@@ -764,6 +764,48 @@ def run_evaluation(
     return report_payload
 
 
+def _enforce_gates(report_payload: dict[str, Any], gates: Sequence[str]) -> bool:
+    """
+    Compare computed metrics against CI thresholds.
+
+    Each gate is 'PIPELINE:METRIC:MIN', e.g. 'Hybrid + Rerank:hit@3:0.45'.
+    Returns False when any gate is misconfigured or below its minimum.
+    """
+    summary = report_payload.get("summary") or {}
+    all_passed = True
+
+    for spec in gates:
+        pipeline, _, rest = spec.rpartition(":")
+        pipeline_name, _, metric = pipeline.rpartition(":")
+        if not pipeline_name or not metric or not rest:
+            print(f"GATE CONFIG ERROR: '{spec}' must be PIPELINE:METRIC:MIN")
+            all_passed = False
+            continue
+        try:
+            minimum = float(rest)
+        except ValueError:
+            print(f"GATE CONFIG ERROR: '{spec}' has a non-numeric minimum '{rest}'")
+            all_passed = False
+            continue
+
+        metrics = summary.get(pipeline_name)
+        if not metrics or metric not in metrics:
+            available = sorted((metrics or {}).keys())
+            print(f"GATE CONFIG ERROR: '{pipeline_name}:{metric}' not found. Available: {available}")
+            all_passed = False
+            continue
+
+        value = float(metrics[metric])
+        passed = value >= minimum
+        all_passed = all_passed and passed
+        print(
+            f"{'GATE PASS' if passed else 'GATE FAIL'}: "
+            f"{pipeline_name} {metric} = {value:.4f} (min {minimum:.4f})"
+        )
+
+    return all_passed
+
+
 def main():
     parser = argparse.ArgumentParser(description="RAG Evaluation Benchmark Runner")
     parser.add_argument(
@@ -814,6 +856,17 @@ def main():
         help="Evaluation split to benchmark ('all', 'dev', 'heldout')",
     )
 
+    parser.add_argument(
+        "--gate",
+        action="append",
+        default=[],
+        metavar="PIPELINE:METRIC:MIN",
+        help=(
+            "Regression gate (repeatable). Exits non-zero when the metric is below MIN. "
+            "Example: --gate 'Hybrid + Rerank:hit@3:0.45'"
+        ),
+    )
+
     args = parser.parse_args()
 
     if args.output:
@@ -821,7 +874,7 @@ def main():
     else:
         dest_path = Path("evals/results/rag_report.mock.json") if args.mock else Path("evals/results/rag_report.json")
 
-    run_evaluation(
+    report_payload = run_evaluation(
         dataset_path=Path(args.dataset),
         output_path=dest_path,
         use_judge=args.judge,
@@ -831,6 +884,12 @@ def main():
         device=args.device,
         split_filter=args.split,
     )
+
+    if args.gate:
+        if not _enforce_gates(report_payload, args.gate):
+            print("\nRetrieval eval gate FAILED - a regression was detected.")
+            sys.exit(1)
+        print("\nRetrieval eval gate PASSED.")
 
 
 if __name__ == "__main__":

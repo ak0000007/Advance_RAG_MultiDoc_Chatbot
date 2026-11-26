@@ -30,6 +30,8 @@ Execute Tier 1 (P1) scale and enterprise architecture backlog from [`AGENTS.md`]
 - [x] **Phase 3: Persistent Chat History & Session Resume**: Relational `threads` index table via `004_create_threads.sql`; atomic turn accumulation; clean dialogue scrubbing; UI sidebar + URL-hash & `localStorage` hydration; verified in `tests/test_threads_api.py`.
 - [x] **Intra-Tenant IDOR, Approver Rights & Unowned Scoping**: Scoped anonymous callers to `owner_user_id IS NULL`; unified approver predicate; barred approver chatting on colleague threads; filtered unowned threads via `AND (%(allow_unowned)s OR owner_user_id IS NOT NULL)` when `ALLOW_UNOWNED_THREADS=false`; verified 16/16 in `tests/test_threads_api.py`.
 - [x] **Phantom Approvals & Resume Interrupted Sync**: Guaranteed `finally` execution in resume handlers (`/chat/resume`, `/chat/resume/stream`), added `_sync_thread_interrupted`, self-healing read-repair in `get_thread` and `_assert_thread_access`; verified in `tests/test_threads_api.py`; documentation in [`Explaination/phantom-approvals-and-resume-interrupted-sync-documentation.html`](Explaination/phantom-approvals-and-resume-interrupted-sync-documentation.html).
+- [x] **PII Redaction Boundary**: [`src/security/pii.py`](src/security/pii.py) (email, `+CC`/labelled phone, Luhn-validated PAN, passport MRZ + labelled value, labelled Aadhaar, SSN; `off|redact|block`) wired at question ingress (422 in block mode), document chunks + grader prompts (`citations.py`, `document_search.py`), retrieval logs, and `write_audit_log` payloads (`approval.py`); config `PII_REDACTION_MODE`; verified 18/18 in [`tests/test_pii_redaction.py`](tests/test_pii_redaction.py).
+- [x] **RAG Eval Regression Gate in CI**: Added repeatable `--gate PIPELINE:METRIC:MIN` to [`evals/rag/runner.py`](evals/rag/runner.py) and an offline `--mock` CI job gating Hybrid Hit@3/nDCG@5 floors; verified 4/4 GATE PASS locally (0.4737 / 0.2913 vs floors 0.45 / 0.27).
 - [x] **CI Build-and-Test Workflow Fix**: Un-ignored and tracked `data/manifest.json`, added fallback distractors in `evals/rag/metrics.py`, and configured `DEV_MODE: "true"` & `LANGCHAIN_TRACING_V2: "false"` in `.github/workflows/ci.yml` (335 passed, 0 failures).
 
 ---
@@ -40,4 +42,5 @@ Execute Tier 1 (P1) scale and enterprise architecture backlog from [`AGENTS.md`]
 ---
 
 ## Next Immediate Action
+0. Full suite now at 359 passed / 1 skipped (routing benchmark skipped by design).
 1. Implement P1 item: Multi-Model Routing (lightweight LLM for intent routing and grading, frontier LLM for final synthesis in [`src/llm/provider.py`](src/llm/provider.py) and [`src/graph/orchestrator.py`](src/graph/orchestrator.py)).

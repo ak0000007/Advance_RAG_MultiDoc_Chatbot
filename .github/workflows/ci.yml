@@ -52,3 +52,16 @@ jobs:
         else
           echo "No tests found in 'tests' directory."
         fi
+
+    - name: RAG retrieval eval regression gate (offline mock)
+      env:
+        PII_REDACTION_MODE: "redact"
+      run: |
+        # Offline mock run over the committed 35-case dataset and data/txt corpus.
+        # Fails the build when Hit@3 or nDCG@5 regresses past the frozen floors.
+        python -m evals.rag.runner --mock \
+          --output /tmp/rag_gate_report.json \
+          --gate "Hybrid (RRF):hit@3:0.45" \
+          --gate "Hybrid (RRF):ndcg@5:0.27" \
+          --gate "Hybrid + Rerank:hit@3:0.45" \
+          --gate "Hybrid + Rerank:ndcg@5:0.27"
