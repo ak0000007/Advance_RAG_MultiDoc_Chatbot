@@ -19,6 +19,7 @@ import jwt
 
 logger = logging.getLogger(__name__)
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, status
+from src.security.pii import PIIDetectedError, scrub_or_block
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
 from langchain_core.messages import HumanMessage, AIMessage
@@ -585,20 +586,31 @@ def _prepare_chat_context(
     """
     messages = []
 
-    # Stateless history (only used when no thread_id is provided)
-    if not request.thread_id and request.history:
-        for msg in request.history:
-            if isinstance(msg, dict):
-                role = msg.get("role", msg.get("type", ""))
-                content = msg.get("content", "")
-                if role in ["human", "user"]:
-                    messages.append(HumanMessage(content=content))
-                elif role in ["ai", "assistant"]:
-                    messages.append(AIMessage(content=content))
-            else:
-                messages.append(msg)
+    try:
+        # Stateless history (only used when no thread_id is provided)
+        if not request.thread_id and request.history:
+            for msg in request.history:
+                if isinstance(msg, dict):
+                    role = msg.get("role", msg.get("type", ""))
+                    content = msg.get("content", "")
+                    if role in ["human", "user"]:
+                        messages.append(
+                            HumanMessage(content=scrub_or_block(str(content), field_name="history"))
+                        )
+                    elif role in ["ai", "assistant"]:
+                        messages.append(
+                            AIMessage(content=scrub_or_block(str(content), field_name="history"))
+                        )
+                else:
+                    messages.append(msg)
 
-    messages.append(HumanMessage(content=request.question))
+        # Ingress boundary: client text must not carry personal data into
+        # prompts, checkpoints, or audit payloads.
+        safe_question = scrub_or_block(request.question, field_name="question")
+    except PIIDetectedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    messages.append(HumanMessage(content=safe_question))
 
     sf_user_id = getattr(auth_user, "sf_user_id", None)
     sf_role = getattr(auth_user, "sf_role", None)
@@ -631,7 +643,7 @@ def _prepare_chat_context(
         sf_auth_active=sf_auth_active,
     )
     inputs = {
-        "question": request.question,
+        "question": safe_question,
         "messages": messages,
         "citations": [],
         "tenant_id": tenant_id,

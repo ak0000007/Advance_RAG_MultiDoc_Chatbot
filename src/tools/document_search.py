@@ -12,6 +12,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.output_parsers import PydanticOutputParser
 from src.rag.grading import ChunkGrade, RetrievalGrade
 from src.retrieval.citations import format_document_citation
+from src.security.pii import scrub_for_log, scrub_text
 
 logger = logging.getLogger(__name__)
 
@@ -165,10 +166,12 @@ def build_document_search_tool(
             async def _grade_single_chunk(document, idx: int):
                 xml_entry, _ = format_document_citation(document, idx)
                 chunk_text = getattr(document, "page_content", "") or str(document)
+                # Grader calls go to a third-party model provider: mask PII first.
+                chunk_text = scrub_text(chunk_text).text
                 try:
                     grade = await grader_llm.ainvoke(
                         {
-                            "question": query,
+                            "question": scrub_text(query).text,
                             "chunk": chunk_text,
                             "context": chunk_text,
                             "format_instructions": parser.get_format_instructions(),
@@ -219,7 +222,7 @@ def build_document_search_tool(
             irrelevance_ratio = (irrelevant_count / total_count) if total_count > 0 else 1.0
 
             logger.info(
-                f"Retrieval Attempt {attempt} | Query: {current_query} | "
+                f"Retrieval Attempt {attempt} | Query: {scrub_for_log(current_query)} | "
                 f"Total: {total_count} | Relevant: {len(relevant_entries)} | "
                 f"Irrelevant: {irrelevant_count} (ratio: {irrelevance_ratio:.2f}) | "
                 f"Threshold: {irrelevance_threshold}"

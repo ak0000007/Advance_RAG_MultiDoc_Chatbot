@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     max_retrieval_attempts: int = 2
     crag_retry_irrelevance_threshold: float = 0.8
     citation_verification_mode: str = "flag"
+    # PII redaction boundary: off | redact (mask) | block (refuse the request)
+    pii_redaction_mode: Literal["off", "redact", "block"] = "redact"
     postgres_url: str | None = None
     qdrant_url: str | None = None
     qdrant_api_key: SecretStr | None = None

@@ -12,6 +12,8 @@ import html
 from pathlib import Path
 from typing import Any
 
+from src.security.pii import scrub_text
+
 
 _DOC_TAG_RE = re.compile(
     r'<document\s+([^>]+)>([\s\S]*?)</document>',
@@ -56,8 +58,10 @@ def format_document_citation(document: Any, index: int = 1) -> tuple[str, dict[s
     title = metadata.get("title") or metadata.get("file_name") or None
     page = _parse_page_number(metadata.get("page"))
 
-    # Sanitize content against control characters
+    # Sanitize content against control characters, then mask personal data
+    # before the chunk can reach a prompt, a citation snippet, or the UI.
     safe_content = re.sub(r"[\x00-\x1f\x7f]", "", page_content).strip()
+    safe_content = scrub_text(safe_content).text
     snippet = (safe_content[:160] + "...") if len(safe_content) > 160 else safe_content
 
     attrs = [

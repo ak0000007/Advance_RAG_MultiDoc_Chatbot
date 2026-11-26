@@ -28,6 +28,7 @@ from langgraph.types import interrupt
 
 from src.graph.state import RAGState
 from src.audit.log import record_proposed, record_decision, record_outcome
+from src.security.pii import scrub_data
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +155,8 @@ def build_human_approval_node(salesforce_client, pool=None):
                     record_id=record_id,
                     record_name=record_name,
                     idempotency_key=idempotency_key,
-                    proposed_payload=approval_data,
+                    # Audit rows are durable (Postgres JSONB): mask PII, keep the shape.
+                    proposed_payload=scrub_data(approval_data)[0],
                     status="proposed",
                 )
             except Exception as exc:
@@ -228,7 +230,7 @@ def build_human_approval_node(salesforce_client, pool=None):
                         await record_outcome(
                             pool=pool,
                             idempotency_key=idempotency_key,
-                            result=response,
+                            result=scrub_data(response)[0],
                             status=outcome_status,
                             action_type=action_type,
                         )
@@ -241,7 +243,7 @@ def build_human_approval_node(salesforce_client, pool=None):
                         await record_outcome(
                             pool=pool,
                             idempotency_key=idempotency_key,
-                            result={"error": str(e)},
+                            result=scrub_data({"error": str(e)})[0],
                             status="failed",
                             action_type=action_type,
                         )
