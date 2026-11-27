@@ -54,7 +54,7 @@ async def test_relevant_first_try():
     rewriter = FakeRewriter([])
     
     tool = build_document_search_tool(retriever, grader, rewriter, max_attempts=2)
-    result = await tool.ainvoke({"query": "my query"})
+    result = await tool.ainvoke({"query": "my query"}, config={"configurable": {"tenant_id": "default"}})
     
     assert "test doc" in result
     assert "Note:" not in result
@@ -72,7 +72,7 @@ async def test_irrelevant_first_relevant_second():
     rewriter = FakeRewriter(["rewritten query"])
     
     tool = build_document_search_tool(retriever, grader, rewriter, max_attempts=2)
-    result = await tool.ainvoke({"query": "my query"})
+    result = await tool.ainvoke({"query": "my query"}, config={"configurable": {"tenant_id": "default"}})
     
     assert "good doc" in result
     assert "bad doc" not in result
@@ -91,7 +91,7 @@ async def test_never_relevant():
     rewriter = FakeRewriter(["rewritten query"])
     
     tool = build_document_search_tool(retriever, grader, rewriter, max_attempts=2)
-    result = await tool.ainvoke({"query": "my query"})
+    result = await tool.ainvoke({"query": "my query"}, config={"configurable": {"tenant_id": "default"}})
     
     assert "Note: Relevance of these documents could not be fully confirmed." in result
     assert "bad doc 2" in result
@@ -107,7 +107,7 @@ async def test_empty_retrieval():
     rewriter = FakeRewriter([])
     
     tool = build_document_search_tool(retriever, grader, rewriter, max_attempts=2)
-    result = await tool.ainvoke({"query": "my query"})
+    result = await tool.ainvoke({"query": "my query"}, config={"configurable": {"tenant_id": "default"}})
     
     assert "No relevant documents were found" in result
     assert retriever.call_count == 1
@@ -122,7 +122,7 @@ async def test_grader_exception():
     rewriter = FakeRewriter([])
     
     tool = build_document_search_tool(retriever, grader, rewriter, max_attempts=2)
-    result = await tool.ainvoke({"query": "my query"})
+    result = await tool.ainvoke({"query": "my query"}, config={"configurable": {"tenant_id": "default"}})
     
     assert "test doc" in result
     assert "Note:" not in result

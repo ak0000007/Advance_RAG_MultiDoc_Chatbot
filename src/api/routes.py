@@ -6,6 +6,7 @@ OCP: add new routers in new files, include them in app.py.
 """
 
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -45,6 +46,7 @@ from src.api.rate_limiter import get_limiter
 from src.llm.provider import is_rate_limit_error, ModelRateLimitError
 from src.llm.usage import (
     TokenUsageCallbackHandler,
+    TurnUsage,
     record_turn_usage,
     check_tenant_quota,
     collect_from_events,
@@ -82,20 +84,32 @@ def _get_sf_jwt_public_key() -> str:
     )
 
 
+_MAX_SEEN_JTIS = 10000
+_SF_JWT_LEEWAY_SECONDS = 30
+
+
 def _check_and_store_jti(jti: str, exp: float) -> bool:
     """
     Check if JTI has already been seen. Returns False if replayed, True if new.
-    Evicts expired JTIs lazily.
+    Stores exp + leeway so tokens cannot be replayed during clock-skew leeway window,
+    and bounds cache size to _MAX_SEEN_JTIS.
     """
     now = time.time()
-    if len(_seen_jtis) > 1000:
+    if len(_seen_jtis) > 1000 or len(_seen_jtis) >= _MAX_SEEN_JTIS:
         expired = [k for k, v in _seen_jtis.items() if v <= now]
         for k in expired:
             _seen_jtis.pop(k, None)
 
-    if jti in _seen_jtis:
+    if len(_seen_jtis) >= _MAX_SEEN_JTIS:
+        excess = len(_seen_jtis) - _MAX_SEEN_JTIS + 1
+        oldest_keys = sorted(_seen_jtis.keys(), key=lambda k: _seen_jtis[k])[:excess]
+        for k in oldest_keys:
+            _seen_jtis.pop(k, None)
+
+    existing_exp = _seen_jtis.get(jti)
+    if existing_exp is not None and existing_exp > now:
         return False
-    _seen_jtis[jti] = exp
+    _seen_jtis[jti] = float(exp) + _SF_JWT_LEEWAY_SECONDS
     return True
 
 
@@ -186,10 +200,34 @@ def _verify_salesforce_jwt(token: str) -> AuthUser:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Enforce maximum lifetime (exp - iat) <= max allowed lifetime (default 120s)
+    # Enforce iat not in the future (beyond leeway) and lifetime 0 < (exp - iat) <= max allowed lifetime
     exp = payload.get("exp")
     iat = payload.get("iat")
-    if exp is None or iat is None or (exp - iat) > settings.sf_jwt_max_lifetime_seconds:
+    if (
+        isinstance(exp, bool)
+        or isinstance(iat, bool)
+        or not isinstance(exp, (int, float))
+        or not isinstance(iat, (int, float))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid 'exp' or 'iat' claim.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    now = time.time()
+    if iat > now + _SF_JWT_LEEWAY_SECONDS:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token issued in the future ('iat' exceeds clock skew leeway).",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if exp <= iat:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token 'exp' must be greater than 'iat'.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if (exp - iat) > settings.sf_jwt_max_lifetime_seconds:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Token lifetime exceeds maximum allowed ({settings.sf_jwt_max_lifetime_seconds}s).",
@@ -253,17 +291,19 @@ def _verify_auth_and_get_user(
         return _verify_salesforce_jwt(token)
 
     # 1. Check api_key_mapping first (maps specific tokens to {username, tenant_id})
-    if settings.api_key_mapping and token:
-        for mapped_key, user_info in settings.api_key_mapping.items():
-            if secrets.compare_digest(token, mapped_key):
-                key_id = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
-                if isinstance(user_info, dict):
-                    uname = user_info.get("username") or settings.sf_default_username or f"key_{key_id}"
-                    tid = user_info.get("tenant_id") or "default"
-                else:
-                    uname = str(user_info)
-                    tid = "default"
-                return AuthUser(uname, tid, api_key_id=key_id)
+    key_mapping = settings.api_key_mapping if isinstance(settings.api_key_mapping, dict) else {}
+    if key_mapping:
+        if token:
+            for mapped_key, user_info in key_mapping.items():
+                if secrets.compare_digest(token, mapped_key):
+                    key_id = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+                    if isinstance(user_info, dict):
+                        uname = user_info.get("username") or settings.sf_default_username or f"key_{key_id}"
+                        tid = user_info.get("tenant_id") or "default"
+                    else:
+                        uname = str(user_info)
+                        tid = "default"
+                    return AuthUser(uname, tid, api_key_id=key_id)
 
     # 2. Check global api_secret_key with constant-time comparison
     required_key = (
@@ -282,6 +322,14 @@ def _verify_auth_and_get_user(
         if settings.sf_default_username:
             return AuthUser(settings.sf_default_username, "default", api_key_id=key_id)
         return AuthUser(f"key_{key_id}", "default", api_key_id=key_id)
+
+    # Fail closed if api_key_mapping was configured (even without api_secret_key)
+    if key_mapping:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     # 3. Dev mode / unauthenticated fallback
     if settings.sf_default_username:
@@ -329,12 +377,19 @@ async def get_graph_for_request(
             override = request.app.dependency_overrides[get_active_graph]
             return override() if callable(override) else override
 
-    from src.llm.credentials import resolve_credential
+    from src.llm.credentials import resolve_credential, MissingCredentialError
     caller_tenant_id, _ = _resolve_caller_identity(auth_user)
     api_key_id = getattr(auth_user, "api_key_id", None) if auth_user else None
 
     try:
         cred = resolve_credential(caller_tenant_id, api_key_id)
+    except MissingCredentialError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    try:
         return get_graph_for_tenant(
             tenant_id=cred.tenant_id,
             provider=cred.provider,
@@ -343,7 +398,17 @@ async def get_graph_for_request(
             api_key_id=api_key_id,
             use_multi_agent=settings.use_multi_agent_architecture,
         )
-    except Exception:
+    except MissingCredentialError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        if settings.deployment_mode == "hosted_byok" or not settings.operator_fallback_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Tenant graph initialization failed.",
+            ) from exc
         return get_active_graph()
 
 
@@ -469,6 +534,34 @@ def _build_config(
     }
 
 
+async def _aget_state_safe(graph, config: dict):
+    """Call graph.aget_state(..., subgraphs=True) when supported, else fallback to aget_state(config)."""
+    fn = getattr(graph, "aget_state", None)
+    if fn is None:
+        return None
+    try:
+        params = inspect.signature(fn).parameters
+        if "subgraphs" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return await fn(config, subgraphs=True)
+    except (TypeError, ValueError):
+        pass
+    return await fn(config)
+
+
+def _extract_interrupt_values(snapshot: Any) -> list[Any]:
+    """Collect interrupt payloads from snapshot tasks and nested subgraph states."""
+    if not snapshot:
+        return []
+    values: list[Any] = []
+    for task in (getattr(snapshot, "tasks", None) or []):
+        for intr in (getattr(task, "interrupts", None) or []):
+            values.append(intr.value)
+        sub_state = getattr(task, "state", None)
+        if sub_state is not None and not isinstance(sub_state, dict):
+            values.extend(_extract_interrupt_values(sub_state))
+    return values
+
+
 async def _assert_thread_access(
     graph,
     thread_id: str,
@@ -495,11 +588,11 @@ async def _assert_thread_access(
         if not hasattr(graph, "aget_state"):
             return None
         check_config = {"configurable": {"thread_id": thread_id}}
-        snapshot = await graph.aget_state(check_config)
+        snapshot = await _aget_state_safe(graph, check_config)
 
     # 1. Thread does not exist yet
     if not snapshot or not snapshot.values:
-        if is_resume:
+        if is_resume or endpoint == "get_audit":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=not_found_detail)
         return snapshot
 
@@ -548,23 +641,27 @@ async def _assert_thread_access(
     # Check approver role if configured:
     # Approvers may inspect (get_thread) and decide (resume/resume_stream) on colleagues' threads
     # ONLY when the thread currently has a pending approval interrupt.
+    # Approvers may inspect audit logs (get_audit) for same-tenant threads even after approval.
     # Approvers may NEVER chat (chat/chat_stream) on another colleague's thread.
-    is_approver_action = endpoint in ("resume", "resume_stream", "get_thread")
+    is_approver_action = endpoint in ("resume", "resume_stream", "get_thread", "get_audit")
     is_approver = False
     if is_approver_action and not is_owner and settings.approver_roles:
         caller_role = getattr(auth_user, "sf_role", None)
         if caller_role and caller_role in settings.approver_roles and stored_owner_tenant == caller_tenant_id:
-            interrupt_values = [
-                intr.value
-                for task in (getattr(snapshot, "tasks", None) or [])
-                for intr in (getattr(task, "interrupts", None) or [])
-            ]
-            if interrupt_values:
+            if endpoint == "get_audit":
                 is_approver = True
-            elif endpoint == "get_thread":
-                # Self-healing: approver accessed thread but interrupt is no longer pending in checkpointer.
-                # Heal threads.interrupted = FALSE to clear phantom from approver's list.
-                await _sync_thread_interrupted(pool, thread_id, False)
+            else:
+                interrupt_values = [
+                    intr.value
+                    for task in (getattr(snapshot, "tasks", None) or [])
+                    for intr in (getattr(task, "interrupts", None) or [])
+                ]
+                if interrupt_values:
+                    is_approver = True
+                elif endpoint == "get_thread":
+                    # Self-healing: approver accessed thread but interrupt is no longer pending in checkpointer.
+                    # Heal threads.interrupted = FALSE to clear phantom from approver's list.
+                    await _sync_thread_interrupted(pool, thread_id, False)
 
     if not is_owner and not is_approver:
         logger.warning(
@@ -601,8 +698,23 @@ def _prepare_chat_context(
                         messages.append(
                             AIMessage(content=scrub_or_block(str(content), field_name="history"))
                         )
+                elif isinstance(msg, str):
+                    messages.append(
+                        HumanMessage(content=scrub_or_block(msg, field_name="history"))
+                    )
+                elif isinstance(msg, HumanMessage):
+                    messages.append(
+                        HumanMessage(content=scrub_or_block(str(msg.content), field_name="history"))
+                    )
+                elif isinstance(msg, AIMessage):
+                    messages.append(
+                        AIMessage(content=scrub_or_block(str(msg.content), field_name="history"))
+                    )
                 else:
-                    messages.append(msg)
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Invalid history entry; expected message dict.",
+                    )
 
         # Ingress boundary: client text must not carry personal data into
         # prompts, checkpoints, or audit payloads.
@@ -645,7 +757,9 @@ def _prepare_chat_context(
     inputs = {
         "question": safe_question,
         "messages": messages,
+        "answer": "",
         "citations": [],
+        "citation_verification": None,
         "tenant_id": tenant_id,
     }
     if sf_username:
@@ -874,14 +988,10 @@ async def _run_and_respond(graph, inputs, config: dict, thread_id: str, pool: An
     )
 
     # Inspect final / paused state
-    snapshot = await graph.aget_state(config)
+    snapshot = await _aget_state_safe(graph, config)
 
-    # Collect interrupt payloads from all pending tasks
-    interrupt_values = [
-        intr.value
-        for task in (snapshot.tasks or [])
-        for intr in (getattr(task, "interrupts", None) or [])
-    ]
+    # Collect interrupt payloads from all pending tasks (including subgraphs)
+    interrupt_values = _extract_interrupt_values(snapshot)
     is_interrupted = bool(interrupt_values)
 
     # Persist usage to database (best-effort)
@@ -1047,12 +1157,8 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
         usage_dict = turn_usage.to_dict()
 
         # Inspect checkpointer state
-        snapshot = await graph.aget_state(config)
-        interrupt_values = [
-            intr.value
-            for task in (snapshot.tasks or [])
-            for intr in (getattr(task, "interrupts", None) or [])
-        ]
+        snapshot = await _aget_state_safe(graph, config)
+        interrupt_values = _extract_interrupt_values(snapshot)
         is_interrupted = bool(interrupt_values)
 
         tenant_id = config.get("configurable", {}).get("tenant_id") or "default"
@@ -1236,8 +1342,9 @@ async def resume_chat(
     base_config = _build_config(request.thread_id, trace_id=trace_id, endpoint="resume")
 
     # Verify the thread actually exists and is interrupted
-    snapshot = await graph.aget_state(base_config)
-    if not snapshot or not snapshot.next:
+    snapshot = await _aget_state_safe(graph, base_config)
+    interrupt_values = _extract_interrupt_values(snapshot)
+    if not snapshot or not snapshot.next or not interrupt_values:
         raise HTTPException(
             status_code=404,
             detail=f"Thread '{request.thread_id}' is not paused or does not exist.",
@@ -1312,8 +1419,9 @@ async def resume_chat_stream(
     trace_id = getattr(request, "trace_id", None) or generate_trace_id()
     base_config = _build_config(request.thread_id, trace_id=trace_id, endpoint="resume_stream")
 
-    snapshot = await graph.aget_state(base_config)
-    if not snapshot or not snapshot.next:
+    snapshot = await _aget_state_safe(graph, base_config)
+    interrupt_values = _extract_interrupt_values(snapshot)
+    if not snapshot or not snapshot.next or not interrupt_values:
         raise HTTPException(
             status_code=404,
             detail=f"Thread '{request.thread_id}' is not paused or does not exist.",
@@ -1368,18 +1476,31 @@ async def resume_chat_stream(
 @router.get("/audit/{thread_id}")
 async def get_thread_audit_log(
     thread_id: str,
-    auth_user: Optional[str] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str | AuthUser] = Depends(_verify_auth_and_get_user),
+    graph=Depends(get_graph_for_request),
     pool=Depends(get_db_pool),
 ):
     """
-    Fetch write audit log entries for a thread scoped strictly to caller's sf_username.
+    Fetch write audit log entries for a thread after enforcing thread ownership/approver access
+    and strict tenant_id isolation.
     """
+    await _assert_thread_access(graph, thread_id, auth_user, endpoint="get_audit", pool=pool)
     if not pool:
         return []
     from src.audit.log import get_audit_records_by_thread
 
-    sf_username = auth_user or settings.sf_default_username or ""
-    records = await get_audit_records_by_thread(pool, thread_id, sf_username)
+    caller_tenant_id, _ = _resolve_caller_identity(auth_user)
+    sf_username = (
+        getattr(auth_user, "username", None)
+        or (str(auth_user) if auth_user else settings.sf_default_username or "")
+    )
+    records = await get_audit_records_by_thread(
+        pool,
+        thread_id,
+        sf_username,
+        tenant_id=caller_tenant_id,
+        allow_thread_scope=True,
+    )
     return records
 
 
@@ -1552,6 +1673,7 @@ async def get_thread(
         auth_user,
         endpoint="get_thread",
         trace_id=trace_id,
+        pool=pool,
     )
 
     if not snapshot or not snapshot.values:
@@ -1564,12 +1686,8 @@ async def get_thread(
     raw_messages = snapshot.values.get("messages", [])
     clean_messages = _extract_clean_thread_messages(raw_messages)
 
-    # 3. Check for pending approval interrupts
-    interrupt_values = [
-        intr.value
-        for task in (snapshot.tasks or [])
-        for intr in (getattr(task, "interrupts", None) or [])
-    ]
+    # 3. Check for pending approval interrupts (including subgraphs)
+    interrupt_values = _extract_interrupt_values(snapshot)
     interrupted = bool(interrupt_values)
     approval_request = interrupt_values[0] if interrupted else None
 

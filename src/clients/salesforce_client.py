@@ -42,19 +42,54 @@ _ALLOWED_SOBJECTS = frozenset({
 
 
 def _parse_api_response(resp: httpx.Response) -> dict[str, Any]:
+    status = getattr(resp, "status_code", 500)
     try:
         raw = resp.json()
         if isinstance(raw, str):
             try:
-                return json.loads(raw)
+                raw = json.loads(raw)
             except (json.JSONDecodeError, ValueError):
-                return {"isSuccess": False, "message": raw, "data": None}
-        return raw
-    except (json.JSONDecodeError, ValueError):
-        text = getattr(resp, "text", "")
-        status = getattr(resp, "status_code", 500)
+                return {"isSuccess": False, "success": False, "statusCode": status, "message": raw, "data": None}
+        if isinstance(raw, list):
+            messages = []
+            first_code = None
+            for item in raw:
+                if isinstance(item, dict):
+                    if first_code is None and item.get("errorCode"):
+                        first_code = item.get("errorCode")
+                    messages.append(str(item.get("message") or item.get("errorCode") or item))
+                else:
+                    messages.append(str(item))
+            return {
+                "isSuccess": False,
+                "success": False,
+                "statusCode": status,
+                "message": "; ".join(messages) if messages else f"HTTP {status} Salesforce error",
+                "errorCode": first_code,
+                "data": None,
+            }
+        if isinstance(raw, dict):
+            if status >= 400 and "isSuccess" not in raw:
+                raw = {
+                    **raw,
+                    "isSuccess": False,
+                    "success": raw.get("success", False),
+                    "statusCode": raw.get("statusCode", status),
+                }
+            return raw
         return {
             "isSuccess": False,
+            "success": False,
+            "statusCode": status,
+            "message": str(raw),
+            "data": None,
+        }
+    except (json.JSONDecodeError, ValueError):
+        text = getattr(resp, "text", "")
+        return {
+            "isSuccess": False,
+            "success": False,
+            "statusCode": status,
             "message": text[:500] if text else f"HTTP {status} non-JSON response",
             "data": None,
         }
@@ -78,6 +113,7 @@ class SalesforceAsyncClient:
         # {username: (token, expiry_timestamp)}
         self._token_cache: dict[str, tuple[str, float]] = {}
         self._lock = asyncio.Lock()
+        self._username_locks: dict[str, asyncio.Lock] = {}
         self._client = http_client
         self._owns_client = http_client is None
 
@@ -120,25 +156,34 @@ class SalesforceAsyncClient:
                     await asyncio.sleep(min(delay, 2.0))
                     continue
                 return resp
-            except (httpx.ConnectError, httpx.ReadTimeout, httpx.NetworkError):
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError):
                 if attempt < max_retries - 1:
                     await asyncio.sleep(base_delay * (2 ** attempt))
                     continue
                 raise
         return await getattr(self.http_client, method.lower())(url, **kwargs)
 
-    async def get_access_token(self, username: str) -> str:
+    async def _get_user_lock(self, username: str) -> asyncio.Lock:
+        async with self._lock:
+            lock = self._username_locks.get(username)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._username_locks[username] = lock
+            return lock
+
+    async def get_access_token(self, username: str, force_refresh: bool = False) -> str:
         """
         Exchange JWT for a Salesforce Access Token scoped to the user.
-        Caches tokens in memory for _TOKEN_TTL seconds to avoid
-        redundant network calls during multi-tool sequences.
-        Guarded by asyncio.Lock to prevent concurrent token exchange races.
+        Caches tokens in memory for _TOKEN_TTL seconds using per-username locks
+        so concurrent users never serialize behind a single global lock.
         """
-        async with self._lock:
+        user_lock = await self._get_user_lock(username)
+        async with user_lock:
             now = time.time()
-            cached = self._token_cache.get(username)
-            if cached and cached[1] > now:
-                return cached[0]
+            if not force_refresh:
+                cached = self._token_cache.get(username)
+                if cached and cached[1] > now:
+                    return cached[0]
 
             payload = {
                 "iss": self.client_id,
@@ -166,22 +211,35 @@ class SalesforceAsyncClient:
             self._token_cache[username] = (token, now + _TOKEN_TTL)
             return token
 
+    async def _authed_request(
+        self,
+        method: str,
+        url: str,
+        username: str,
+        extra_headers: Optional[dict[str, str]] = None,
+        **kwargs,
+    ) -> httpx.Response:
+        """Execute an authenticated SF request; on HTTP 401 evict cache & retry once."""
+        token = await self.get_access_token(username)
+        headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
+        resp = await self._request_with_retry(method, url, headers=headers, **kwargs)
+        if resp.status_code == 401:
+            self._token_cache.pop(username, None)
+            token = await self.get_access_token(username, force_refresh=True)
+            headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
+            resp = await self._request_with_retry(method, url, headers=headers, **kwargs)
+        return resp
+
     async def get_opportunities(self, username: str, search: Optional[str] = None) -> dict[str, Any]:
         """
         Call the custom Apex REST API: GET /services/apexrest/AgentOpportunities
         """
-        token = await self.get_access_token(username)
-
         url = f"{self.domain}/services/apexrest/AgentOpportunities"
         params = {"search": search} if search else {}
 
-        resp = await self._request_with_retry(
-            "get",
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            params=params,
-        )
-        resp.raise_for_status()
+        resp = await self._authed_request("get", url, username, params=params)
+        if resp.status_code >= 500:
+            resp.raise_for_status()
         return _parse_api_response(resp)
 
     async def update_opportunity_status(
@@ -192,32 +250,22 @@ class SalesforceAsyncClient:
         Returns the structured JSON from OpportunityStatusAPI.cls.
         Raises on HTTP 5xx; passes 4xx back as structured errors for the caller to handle.
         """
-        token = await self.get_access_token(username)
-
         url = f"{self.domain}/services/apexrest/Opportunity/StatusUpdate/"
         payload = {
             "opportunityId": opportunity_id,
             "newStatus": new_status,
         }
-        
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        }
-        
+        extra_headers = {"Content-Type": "application/json"}
         if idempotency_key:
-            # Standard header for idempotency (clicked-twice protection)
-            # Used by downstream systems to deduplicate retry requests.
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "patch",
             url,
-            headers=headers,
+            username,
+            extra_headers=extra_headers,
             json=payload,
         )
-        # 5xx = server fault → raise so caller sees an exception
-        # 4xx = business error → return structured JSON for the agent to report
         if resp.status_code >= 500:
             resp.raise_for_status()
 
@@ -250,24 +298,25 @@ class SalesforceAsyncClient:
 
     async def get_booking(self, username: str, booking_id_or_name: Optional[str] = None) -> dict[str, Any]:
         """GET /services/apexrest/Agent/Booking/Get/ — single by ID/name or all user bookings."""
-        token = await self.get_access_token(username)
         params: dict[str, str] = {}
         if booking_id_or_name and booking_id_or_name.strip():
             booking_id = booking_id_or_name.strip()
             if not _SF_ID_RE.match(booking_id):
+                token = await self.get_access_token(username)
                 resolved = await self._resolve_id_by_name(token, "Booking__c", booking_id)
                 if not resolved:
                     return {"isSuccess": False, "message": f"No booking found with name '{booking_id}'.", "data": None}
                 booking_id = resolved
             params["bookingId"] = booking_id
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "get",
             f"{self.domain}/services/apexrest/Agent/Booking/Get/",
-            headers={"Authorization": f"Bearer {token}"},
+            username,
             params=params,
         )
-        resp.raise_for_status()
+        if resp.status_code >= 500:
+            resp.raise_for_status()
         return _parse_api_response(resp)
 
     async def update_booking(
@@ -278,16 +327,16 @@ class SalesforceAsyncClient:
         idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """PATCH /services/apexrest/Agent/Booking/Update/"""
-        token = await self.get_access_token(username)
         payload = {"bookingId": booking_id, **update_fields}
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        extra_headers = {"Content-Type": "application/json"}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "patch",
             f"{self.domain}/services/apexrest/Agent/Booking/Update/",
-            headers=headers,
+            username,
+            extra_headers=extra_headers,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -299,17 +348,26 @@ class SalesforceAsyncClient:
     async def get_travel_packages(
         self, username: str, package_id: Optional[str] = None
     ) -> dict[str, Any]:
-        """GET /services/apexrest/Agent/TravelPackage/Get/ — single by ID or all active."""
-        token = await self.get_access_token(username)
-        params = {"packageId": package_id} if package_id else {}
+        """GET /services/apexrest/Agent/TravelPackage/Get/ — single by ID/name or all active."""
+        params: dict[str, str] = {}
+        if package_id and package_id.strip():
+            pid = package_id.strip()
+            if not _SF_ID_RE.match(pid):
+                token = await self.get_access_token(username)
+                resolved = await self._resolve_id_by_name(token, "Travel_Package__c", pid)
+                if not resolved:
+                    return {"isSuccess": False, "message": f"No travel package found with name '{pid}'.", "data": None}
+                pid = resolved
+            params["packageId"] = pid
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "get",
             f"{self.domain}/services/apexrest/Agent/TravelPackage/Get/",
-            headers={"Authorization": f"Bearer {token}"},
+            username,
             params=params,
         )
-        resp.raise_for_status()
+        if resp.status_code >= 500:
+            resp.raise_for_status()
         return _parse_api_response(resp)
 
     async def update_travel_package(
@@ -320,16 +378,16 @@ class SalesforceAsyncClient:
         idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """PATCH /services/apexrest/Agent/TravelPackage/Update/"""
-        token = await self.get_access_token(username)
         payload = {"packageId": package_id, **update_fields}
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        extra_headers = {"Content-Type": "application/json"}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "patch",
             f"{self.domain}/services/apexrest/Agent/TravelPackage/Update/",
-            headers=headers,
+            username,
+            extra_headers=extra_headers,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -344,28 +402,36 @@ class SalesforceAsyncClient:
         booking_id: Optional[str] = None,
         payment_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """GET /services/apexrest/Agent/Payment/Get/ — by paymentId, bookingId, or all user payments."""
-        token = await self.get_access_token(username)
+        """GET /services/apexrest/Agent/Payment/Get/ — by paymentId/name, bookingId/name, or all user payments."""
         params: dict[str, str] = {}
 
         if payment_id and payment_id.strip():
-            params["paymentId"] = payment_id.strip()
+            pid = payment_id.strip()
+            if not _SF_ID_RE.match(pid):
+                token = await self.get_access_token(username)
+                resolved = await self._resolve_id_by_name(token, "Payment__c", pid)
+                if not resolved:
+                    return {"isSuccess": False, "message": f"No payment found with name '{pid}'.", "data": None}
+                pid = resolved
+            params["paymentId"] = pid
         elif booking_id and booking_id.strip():
             bid = booking_id.strip()
             if not _SF_ID_RE.match(bid):
+                token = await self.get_access_token(username)
                 resolved = await self._resolve_id_by_name(token, "Booking__c", bid)
                 if not resolved:
                     return {"isSuccess": False, "message": f"No booking found with name '{bid}'.", "data": None}
                 bid = resolved
             params["bookingId"] = bid
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "get",
             f"{self.domain}/services/apexrest/Agent/Payment/Get/",
-            headers={"Authorization": f"Bearer {token}"},
+            username,
             params=params,
         )
-        resp.raise_for_status()
+        if resp.status_code >= 500:
+            resp.raise_for_status()
         return _parse_api_response(resp)
 
     async def update_payment(
@@ -376,16 +442,16 @@ class SalesforceAsyncClient:
         idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """PATCH /services/apexrest/Agent/Payment/Update/"""
-        token = await self.get_access_token(username)
         payload = {"paymentId": payment_id, **update_fields}
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        extra_headers = {"Content-Type": "application/json"}
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            extra_headers["Idempotency-Key"] = idempotency_key
 
-        resp = await self._request_with_retry(
+        resp = await self._authed_request(
             "patch",
             f"{self.domain}/services/apexrest/Agent/Payment/Update/",
-            headers=headers,
+            username,
+            extra_headers=extra_headers,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -405,22 +471,26 @@ class SalesforceAsyncClient:
         if not record_ids or not user_id:
             return {}
 
-        safe_ids = [re.sub(r'[^a-zA-Z0-9]', '', rid) for rid in record_ids if rid]
-        if not safe_ids:
+        safe_ids = [
+            clean
+            for rid in record_ids
+            if rid and (clean := re.sub(r'[^a-zA-Z0-9]', '', str(rid)))
+        ]
+        safe_user_id = re.sub(r'[^a-zA-Z0-9]', '', str(user_id))
+        if not safe_ids or not safe_user_id:
             return {}
 
         formatted_ids = ",".join(f"'{rid}'" for rid in safe_ids)
-        safe_user_id = re.sub(r'[^a-zA-Z0-9]', '', user_id)
         soql = f"SELECT RecordId, HasReadAccess FROM UserRecordAccess WHERE UserId = '{safe_user_id}' AND RecordId IN ({formatted_ids})"
 
-        uname = auth_username or "default_user"
+        uname = auth_username or user_id
         token = await self.get_access_token(uname)
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
-        url = f"{self.domain.rstrip('/')}/services/data/v60.0/query/?q={soql}"
-        resp = await self._request_with_retry("get", url, headers=headers)
+        url = f"{self.domain.rstrip('/')}/services/data/v60.0/query/"
+        resp = await self._request_with_retry("get", url, headers=headers, params={"q": soql})
         if resp.status_code >= 400:
             raise RuntimeError(f"Salesforce UserRecordAccess query failed HTTP {resp.status_code}: {resp.text}")
 

@@ -91,7 +91,7 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
                 "Specify SF_DEFAULT_USERNAME or use API_KEY_MAPPING."
             )
 
-    # 7. SF_AUTH_ENABLED=true without public key / audience / issuer
+    # 7. SF_AUTH_ENABLED=true without public key / audience / issuer / SF client
     if getattr(settings, "sf_auth_enabled", False):
         pub_key = getattr(settings, "sf_jwt_public_key", None)
         pub_key_val = (
@@ -106,12 +106,19 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
         if not (has_key and has_aud and has_iss):
             fatals.append("SF_AUTH_ENABLED=true requires SF_JWT_PUBLIC_KEY (or path), SF_JWT_AUDIENCE, and SF_JWT_ISSUER.")
 
+        has_sf_access_client = bool(mock_sf or has_sf_creds)
+        if not has_sf_access_client:
+            fatals.append(
+                "SF_AUTH_ENABLED=true requires Salesforce credentials (SF_CLIENT_ID and SF_PRIVATE_KEY_PATH) "
+                "or MOCK_SALESFORCE=true for record-level access resolution."
+            )
+
     # 8. CORS origins containing wildcard in production
     cors_origins = getattr(settings, "cors_origins", [])
     if is_prod and "*" in cors_origins:
         warnings.append("CORS_ORIGINS contains wildcard '*' in production.")
 
-    # 9. Multi-worker deployment with MemorySaver
+    # 9. Multi-worker deployment with MemorySaver or in-memory JTI replay store
     workers_env = os.environ.get("WEB_CONCURRENCY", "1")
     try:
         workers = int(workers_env)
@@ -122,6 +129,15 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
             f"Multi-worker deployment detected (WEB_CONCURRENCY={workers}) with MemorySaver. "
             "Session states and pending approvals will not be shared across worker processes."
         )
+    if workers > 1 and getattr(settings, "sf_auth_enabled", False):
+        msg = (
+            f"SF_AUTH_ENABLED=true with WEB_CONCURRENCY={workers} uses an in-memory JTI replay cache "
+            "that is not shared across worker processes."
+        )
+        if is_prod:
+            fatals.append(msg)
+        else:
+            warnings.append(msg)
 
     # 10. Deployment topology and credential isolation (BYOK)
     dep_mode = getattr(settings, "deployment_mode", "solo")

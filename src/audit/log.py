@@ -36,28 +36,31 @@ async def record_proposed(
     idempotency_key: str,
     proposed_payload: dict[str, Any],
     status: str = "proposed",
+    tenant_id: str = "default",
 ) -> None:
     """Record initial proposal before human approval interrupt."""
     query = """
         INSERT INTO write_audit_log (
-            thread_id, sf_username, action_type, record_id, record_name,
+            thread_id, tenant_id, sf_username, action_type, record_id, record_name,
             idempotency_key, proposed_payload, status, updated_at
         ) VALUES (
-            %(thread_id)s, %(sf_username)s, %(action_type)s, %(record_id)s, %(record_name)s,
+            %(thread_id)s, %(tenant_id)s, %(sf_username)s, %(action_type)s, %(record_id)s, %(record_name)s,
             %(idempotency_key)s, %(proposed_payload)s, %(status)s, now()
         )
         ON CONFLICT (idempotency_key) DO UPDATE SET
-            thread_id = EXCLUDED.thread_id,
-            sf_username = EXCLUDED.sf_username,
             action_type = EXCLUDED.action_type,
             record_id = EXCLUDED.record_id,
             record_name = EXCLUDED.record_name,
             proposed_payload = EXCLUDED.proposed_payload,
             status = EXCLUDED.status,
-            updated_at = now();
+            updated_at = now()
+        WHERE write_audit_log.status = 'proposed'
+          AND write_audit_log.thread_id = EXCLUDED.thread_id
+          AND write_audit_log.tenant_id = EXCLUDED.tenant_id;
     """
     params = {
         "thread_id": thread_id,
+        "tenant_id": tenant_id or "default",
         "sf_username": sf_username,
         "action_type": action_type,
         "record_id": record_id,
@@ -146,18 +149,41 @@ async def record_outcome(
 async def get_audit_records_by_thread(
     pool,
     thread_id: str,
-    sf_username: str,
+    sf_username: str = "",
+    tenant_id: str = "default",
+    allow_thread_scope: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch all audit log rows for a thread scoped to authenticated sf_username."""
-    query = """
-        SELECT id, thread_id, sf_username, action_type, record_id, record_name,
-               idempotency_key, proposed_payload, decision, status, result,
-               created_at, updated_at
-        FROM write_audit_log
-        WHERE thread_id = %(thread_id)s AND sf_username = %(sf_username)s
-        ORDER BY created_at ASC;
     """
-    params = {"thread_id": thread_id, "sf_username": sf_username}
+    Fetch audit log rows for a thread scoped strictly by tenant_id.
+    Includes approver column. When allow_thread_scope=False, additionally
+    restricts rows to those where sf_username or approver matches caller.
+    """
+    if allow_thread_scope:
+        query = """
+            SELECT id, thread_id, tenant_id, sf_username, approver, action_type, record_id, record_name,
+                   idempotency_key, proposed_payload, decision, status, result,
+                   created_at, updated_at
+            FROM write_audit_log
+            WHERE thread_id = %(thread_id)s
+              AND tenant_id = %(tenant_id)s
+            ORDER BY created_at ASC;
+        """
+    else:
+        query = """
+            SELECT id, thread_id, tenant_id, sf_username, approver, action_type, record_id, record_name,
+                   idempotency_key, proposed_payload, decision, status, result,
+                   created_at, updated_at
+            FROM write_audit_log
+            WHERE thread_id = %(thread_id)s
+              AND tenant_id = %(tenant_id)s
+              AND (sf_username = %(sf_username)s OR approver = %(sf_username)s)
+            ORDER BY created_at ASC;
+        """
+    params = {
+        "thread_id": thread_id,
+        "tenant_id": tenant_id or "default",
+        "sf_username": sf_username,
+    }
     async with _get_conn(pool) as conn:
         res = await conn.execute(query, params)
         rows = await res.fetchall()

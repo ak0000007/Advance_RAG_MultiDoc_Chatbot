@@ -40,22 +40,38 @@ def _build_idempotency_key(
     thread_id: str | None,
     record_id: str,
     action_suffix: str,
+    msg_id: str | None = None,
+    update_fields: dict | None = None,
 ) -> str:
     if tool_call_id:
-        return tool_call_id
-    raw = f"{thread_id or ''}:{record_id}:{action_suffix}"
+        return f"{thread_id}:{tool_call_id}" if thread_id else tool_call_id
+    fields_hash = hashlib.sha256(
+        json.dumps(update_fields or {}, sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+    raw = f"{thread_id or ''}:{record_id}:{action_suffix}:{msg_id or ''}:{fields_hash}"
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def build_human_approval_node(salesforce_client, pool=None):
+def build_human_approval_node(salesforce_client, pool=None, max_writes_per_session: int | None = None):
     """
     Factory: returns an async graph node with salesforce_client closed over.
     Handles all action types that carry __requires_approval__ in their payload.
     """
 
-    async def _execute_update(action_type: str, approval_data: dict, idempotency_key: str) -> dict:
-        """Call the correct client method based on action_type. Returns SF response dict."""
-        username = approval_data["sf_username"]
+    async def _execute_update(
+        action_type: str,
+        approval_data: dict,
+        idempotency_key: str,
+        exec_username: str,
+    ) -> dict:
+        """Call the correct client method based on action_type using verified caller identity."""
+        if not exec_username:
+            return {
+                "isSuccess": False,
+                "statusCode": 401,
+                "message": "Missing authenticated Salesforce username for execution.",
+            }
+        username = exec_username
         action_type = action_type or "opportunity_update"
 
         if action_type == "opportunity_update":
@@ -102,20 +118,48 @@ def build_human_approval_node(salesforce_client, pool=None):
         # ── Find the ToolMessage carrying the approval request ──────────────
         approval_msg = None
         approval_data = None
+        resolved_call_ids: set[str] = set()
         for msg in reversed(messages):
             if not hasattr(msg, "tool_call_id"):
                 break
             try:
                 data = json.loads(msg.content)
                 if isinstance(data, dict) and data.get("__requires_approval__"):
+                    tc_id = getattr(msg, "tool_call_id", None)
+                    if tc_id and tc_id in resolved_call_ids:
+                        continue
                     approval_msg = msg
                     approval_data = data
                     break
             except (json.JSONDecodeError, TypeError, AttributeError):
+                tc_id = getattr(msg, "tool_call_id", None)
+                if tc_id:
+                    resolved_call_ids.add(tc_id)
                 continue
 
         if approval_msg is None or approval_data is None:
             return _NO_UPDATE
+
+        # Enforce live session_write_cap before interrupting/executing (guards parallel writes)
+        from src.config import settings
+        from src.write_guards import session_write_cap
+
+        effective_cap = (
+            max_writes_per_session
+            if max_writes_per_session is not None
+            else getattr(settings, "max_writes_per_session", 5)
+        )
+        live_write_count = state.get("write_count", 0)
+        if cap_err := session_write_cap(live_write_count, effective_cap):
+            return {
+                "messages": [
+                    ToolMessage(
+                        content=cap_err,
+                        tool_call_id=approval_msg.tool_call_id,
+                        id=approval_msg.id,
+                    )
+                ]
+            }
 
         action_type = approval_data.get("action_type") or "opportunity_update"
 
@@ -131,11 +175,17 @@ def build_human_approval_node(salesforce_client, pool=None):
 
         # ── Build idempotency key before interrupt() ─────────────────────────
         thread_id: str | None = config.get("configurable", {}).get("thread_id") if config else None
+        fallback_fields = approval_data.get("update_fields")
+        if fallback_fields is None and approval_data.get("new_status"):
+            fallback_fields = {"new_status": approval_data.get("new_status")}
+        msg_nonce = getattr(approval_msg, "id", None) or str(len(messages))
         idempotency_key = _build_idempotency_key(
             tool_call_id=getattr(approval_msg, "tool_call_id", None),
             thread_id=thread_id,
             record_id=record_id,
             action_suffix=action_suffix,
+            msg_id=msg_nonce,
+            update_fields=fallback_fields,
         )
 
         # ── Audit: record proposed write before interrupt ───────────────────
@@ -147,6 +197,12 @@ def build_human_approval_node(salesforce_client, pool=None):
                     or state.get("sf_username")
                     or ""
                 )
+                tenant_id = (
+                    (config.get("configurable", {}).get("tenant_id") if config else None)
+                    or state.get("owner_tenant_id")
+                    or state.get("tenant_id")
+                    or "default"
+                )
                 await record_proposed(
                     pool=pool,
                     thread_id=thread_id or "",
@@ -155,9 +211,10 @@ def build_human_approval_node(salesforce_client, pool=None):
                     record_id=record_id,
                     record_name=record_name,
                     idempotency_key=idempotency_key,
-                    # Audit rows are durable (Postgres JSONB): mask PII, keep the shape.
-                    proposed_payload=scrub_data(approval_data)[0],
+                    # Audit rows are durable (Postgres JSONB): always mask PII even in block mode.
+                    proposed_payload=scrub_data(approval_data, mode="redact")[0],
                     status="proposed",
+                    tenant_id=str(tenant_id),
                 )
             except Exception as exc:
                 logger.warning(f"Audit log record_proposed bypassed: {exc}")
@@ -213,42 +270,69 @@ def build_human_approval_node(salesforce_client, pool=None):
             except Exception:
                 pass
         elif decision == "Approve":
-            try:
-                response = await _execute_update(action_type, approval_data, idempotency_key)
-                if response.get("isSuccess"):
-                    result = f"Success: {response.get('message')}"
-                    write_success = True
-                    outcome_status = "executed"
-                else:
-                    result = (
-                        f"Failed: {response.get('message')} "
-                        f"(HTTP {response.get('statusCode')})"
-                    )
-                    outcome_status = "failed"
+            # Re-check live write_count right before executing DML
+            live_write_count = state.get("write_count", 0)
+            if cap_err := session_write_cap(live_write_count, effective_cap):
+                result = cap_err
                 if pool is not None:
                     try:
                         await record_outcome(
                             pool=pool,
                             idempotency_key=idempotency_key,
-                            result=scrub_data(response)[0],
-                            status=outcome_status,
-                            action_type=action_type,
-                        )
-                    except Exception as exc:
-                        logger.warning(f"Audit log record_outcome bypassed: {exc}")
-            except Exception as e:
-                result = f"Failed to execute Salesforce update: {str(e)}"
-                if pool is not None:
-                    try:
-                        await record_outcome(
-                            pool=pool,
-                            idempotency_key=idempotency_key,
-                            result=scrub_data({"error": str(e)})[0],
+                            result={"error": cap_err},
                             status="failed",
                             action_type=action_type,
                         )
                     except Exception as exc:
-                        logger.warning(f"Audit log record_outcome error bypassed: {exc}")
+                        logger.warning(f"Audit log record_outcome bypassed: {exc}")
+            else:
+                exec_username = (
+                    (config.get("configurable", {}).get("sf_username") if config else None)
+                    or approval_data.get("sf_username")
+                    or state.get("sf_username")
+                    or ""
+                )
+                try:
+                    response = await _execute_update(
+                        action_type,
+                        approval_data,
+                        idempotency_key,
+                        exec_username=str(exec_username),
+                    )
+                    if response.get("isSuccess"):
+                        result = f"Success: {response.get('message')}"
+                        write_success = True
+                        outcome_status = "executed"
+                    else:
+                        result = (
+                            f"Failed: {response.get('message')} "
+                            f"(HTTP {response.get('statusCode')})"
+                        )
+                        outcome_status = "failed"
+                    if pool is not None:
+                        try:
+                            await record_outcome(
+                                pool=pool,
+                                idempotency_key=idempotency_key,
+                                result=scrub_data(response, mode="redact")[0],
+                                status=outcome_status,
+                                action_type=action_type,
+                            )
+                        except Exception as exc:
+                            logger.warning(f"Audit log record_outcome bypassed: {exc}")
+                except Exception as e:
+                    result = f"Failed to execute Salesforce update: {str(e)}"
+                    if pool is not None:
+                        try:
+                            await record_outcome(
+                                pool=pool,
+                                idempotency_key=idempotency_key,
+                                result=scrub_data({"error": str(e)}, mode="redact")[0],
+                                status="failed",
+                                action_type=action_type,
+                            )
+                        except Exception as exc:
+                            logger.warning(f"Audit log record_outcome error bypassed: {exc}")
         else:  # Reject
             result = f"Action aborted: User rejected — '{record_name}'."
             try:

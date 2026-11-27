@@ -8,6 +8,7 @@ import re
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 
+from src.tools.travel_tools import _sanitize_field
 from src.write_guards import single_record_guard, bulk_intent_guard, session_write_cap
 
 
@@ -50,14 +51,13 @@ def build_salesforce_opportunities_tool(salesforce_client):
             results = []
             for item in data:
                 fields = []
-                if item.get("id"):        fields.append(f"ID: {item['id']}")
-                # Sanitize name: strip control chars & cap length to prevent prompt injection
-                raw_name = item.get("name", "")
-                safe_name = re.sub(r'[\x00-\x1f\x7f]', '', raw_name)[:120]
+                if item.get("id"):        fields.append(f"ID: {_sanitize_field(item['id'], 32)}")
+                # Sanitize name: handle None, strip control chars, redact PII, escape XML fences & cap length
+                safe_name = _sanitize_field(item.get("name") or "", 120)
                 if safe_name:             fields.append(f"Name: {safe_name}")
-                if item.get("stageName"): fields.append(f"Stage: {item['stageName']}")
-                if item.get("amount"):    fields.append(f"Amount: ${item['amount']}")
-                if item.get("closeDate"): fields.append(f"Close Date: {item['closeDate']}")
+                if item.get("stageName"): fields.append(f"Stage: {_sanitize_field(item['stageName'], 80)}")
+                if item.get("amount") is not None: fields.append(f"Amount: ${_sanitize_field(item['amount'], 32)}")
+                if item.get("closeDate"): fields.append(f"Close Date: {_sanitize_field(item['closeDate'], 40)}")
                 results.append(" | ".join(fields))
 
             header = f"Found {len(results)} opportunity(ies)."
@@ -66,7 +66,7 @@ def build_salesforce_opportunities_tool(salesforce_client):
                     " Multiple matches found — if the user wants to update one, "
                     "ask them to confirm which specific opportunity before proceeding."
                 )
-            return header + "\n" + "\n".join(results)
+            return header + "\n<crm_records>\n" + "\n".join(results) + "\n</crm_records>"
 
         except Exception as e:
             return f"Failed to execute Salesforce query: {str(e)}"

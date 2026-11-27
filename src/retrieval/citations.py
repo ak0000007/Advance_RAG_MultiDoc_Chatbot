@@ -58,10 +58,11 @@ def format_document_citation(document: Any, index: int = 1) -> tuple[str, dict[s
     title = metadata.get("title") or metadata.get("file_name") or None
     page = _parse_page_number(metadata.get("page"))
 
-    # Sanitize content against control characters, then mask personal data
-    # before the chunk can reach a prompt, a citation snippet, or the UI.
+    # Sanitize content against control characters, mask personal data even in block mode,
+    # and escape angle brackets so document text cannot break out of <document> XML fences.
     safe_content = re.sub(r"[\x00-\x1f\x7f]", "", page_content).strip()
-    safe_content = scrub_text(safe_content).text
+    safe_content = scrub_text(safe_content, mode="redact").text
+    safe_content = safe_content.replace("<", "&lt;").replace(">", "&gt;")
     snippet = (safe_content[:160] + "...") if len(safe_content) > 160 else safe_content
 
     attrs = [

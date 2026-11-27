@@ -42,7 +42,7 @@ class TestSettings:
         assert s.writes_enabled is True
         assert s.reranker_model_name == "BAAI/bge-reranker-v2-m3"
         assert s.retrieval_confidence_threshold == 0.7
-        assert s.bm25_store_path == "./data/bm25_index.pkl"
+        assert s.bm25_store_path == "./data/bm25_index.json"
         assert s.sf_login_url == "https://login.salesforce.com"
 
     def test_cors_origins_from_json_string(self):
@@ -632,18 +632,20 @@ class TestApprovalIdempotencyKey:
     def test_with_tool_call_id(self):
         from src.graph.approval import _build_idempotency_key
         key = _build_idempotency_key("tc-123", "thread-1", "rec-1", "update")
-        assert key == "tc-123"
+        assert key == "thread-1:tc-123"
 
     def test_fallback_sha256(self):
         from src.graph.approval import _build_idempotency_key
         key = _build_idempotency_key(None, "thread-1", "rec-1", "update")
-        expected = hashlib.sha256("thread-1:rec-1:update".encode()).hexdigest()
+        fields_hash = hashlib.sha256(b"{}").hexdigest()[:16]
+        expected = hashlib.sha256(f"thread-1:rec-1:update::{fields_hash}".encode()).hexdigest()
         assert key == expected
 
     def test_fallback_no_thread(self):
         from src.graph.approval import _build_idempotency_key
         key = _build_idempotency_key(None, None, "rec-1", "Closed Won")
-        expected = hashlib.sha256(":rec-1:Closed Won".encode()).hexdigest()
+        fields_hash = hashlib.sha256(b"{}").hexdigest()[:16]
+        expected = hashlib.sha256(f":rec-1:Closed Won::{fields_hash}".encode()).hexdigest()
         assert key == expected
 
 

@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     postgres_url: str | None = None
     qdrant_url: str | None = None
     qdrant_api_key: SecretStr | None = None
-    bm25_store_path: str = "./data/bm25_index.pkl"
+    bm25_store_path: str = "./data/bm25_index.json"
 
     # Salesforce JWT
     sf_client_id: str | None = None

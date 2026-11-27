@@ -1,0 +1,38 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local Databases & Vector Storage
+postgres_storage/
+qdrant_storage/
+qdrant_data/
+local_test_qdrant*/
+vector_stores/
+*.db
+
+# Version Control & Dev Tooling
+.git/
+.gitignore
+.github/
+.pytest_cache/
+.agents/
+scratch/
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Generated Docs & Test Artifacts
+Explaination/
+Explanation/
+tests/test_report.html
+*.html
+!src/ui/static/*.html

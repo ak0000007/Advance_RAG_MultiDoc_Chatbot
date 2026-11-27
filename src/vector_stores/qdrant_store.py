@@ -24,22 +24,12 @@ class QdrantStore:
         self.embeddings = embeddings
         self.collection_name = collection_name
 
-        # Remote Qdrant with local fallback
+        # Remote Qdrant: fail fast (with brief retry) when url is configured without explicit fallback path
         if url:
-            use_remote = False
-            try:
-                import socket
-                from urllib.parse import urlparse
-                p = urlparse(url)
-                host = p.hostname or "localhost"
-                port = p.port or (443 if p.scheme == "https" else 80)
-                sock = socket.create_connection((host, port), timeout=0.5)
-                sock.close()
-                use_remote = True
-            except Exception:
-                use_remote = False
-
-            if use_remote:
+            import time as _time
+            last_exc: Exception | None = None
+            connected = False
+            for attempt in range(2):
                 try:
                     self.vector_store = QdrantVectorStore.construct_instance(
                         embedding=embeddings,
@@ -47,16 +37,24 @@ class QdrantStore:
                         client_options={"url": url, "api_key": api_key, "timeout": 2.0},
                     )
                     self.vector_store.client.get_collections()
-                except Exception:
-                    use_remote = False
+                    connected = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        _time.sleep(0.2)
 
-            if not use_remote:
-                fallback_path = path or "./qdrant_data"
-                self.vector_store = QdrantVectorStore.construct_instance(
-                    embedding=embeddings,
-                    collection_name=collection_name,
-                    client_options={"path": fallback_path},
-                )
+            if not connected:
+                if path:
+                    self.vector_store = QdrantVectorStore.construct_instance(
+                        embedding=embeddings,
+                        collection_name=collection_name,
+                        client_options={"path": path},
+                    )
+                else:
+                    raise RuntimeError(
+                        f"Configured Qdrant URL '{url}' is unreachable: {last_exc}"
+                    ) from last_exc
 
         # Local persistent Qdrant
         elif path:
@@ -79,20 +77,26 @@ class QdrantStore:
         """
         Return a LangChain retriever.
         Optional metadata_filter applies exact match filtering or permission-aware filtering on document metadata.
+        Fails closed (returns empty retriever) when tenant_id is missing/empty in multi-tenant or SF-auth mode.
         """
+        from langchain_core.runnables import RunnableLambda
+        from src.config import settings
+
         kwargs = search_kwargs.copy() if search_kwargs else {"k": 4}
+        is_multi_tenant = getattr(settings, "deployment_mode", "solo") != "solo"
 
         if metadata_filter:
             if metadata_filter.get("sf_auth_active"):
-                must_conditions = []
-                tenant_id = metadata_filter.get("tenant_id")
-                if tenant_id:
-                    must_conditions.append(
-                        models.FieldCondition(
-                            key="metadata.tenant_id",
-                            match=models.MatchValue(value=tenant_id),
-                        )
+                tenant_id = str(metadata_filter.get("tenant_id") or "").strip()
+                if not tenant_id:
+                    return RunnableLambda(lambda _q: [])
+
+                must_conditions = [
+                    models.FieldCondition(
+                        key="metadata.tenant_id",
+                        match=models.MatchValue(value=tenant_id),
                     )
+                ]
 
                 should_conditions = [
                     models.FieldCondition(
@@ -122,6 +126,11 @@ class QdrantStore:
                     must_not=must_not_conditions,
                 )
             else:
+                if "tenant_id" in metadata_filter and not str(metadata_filter.get("tenant_id") or "").strip():
+                    return RunnableLambda(lambda _q: [])
+                if is_multi_tenant and not str(metadata_filter.get("tenant_id") or "").strip():
+                    return RunnableLambda(lambda _q: [])
+
                 must_conditions = [
                     models.FieldCondition(
                         key=f"metadata.{key}",
@@ -130,6 +139,8 @@ class QdrantStore:
                     for key, value in metadata_filter.items()
                 ]
                 kwargs["filter"] = models.Filter(must=must_conditions)
+        elif is_multi_tenant:
+            return RunnableLambda(lambda _q: [])
 
         return self.vector_store.as_retriever(
             search_kwargs=kwargs

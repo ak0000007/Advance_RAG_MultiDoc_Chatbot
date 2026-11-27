@@ -8,16 +8,21 @@ Classifies incoming user intent into one of three specialist domains:
   - 'multi': Requests spanning multiple domains (resolved via priority: crm > travel > docs)
 """
 
+import json
+import logging
 import re
 from typing import Literal
 from pydantic import BaseModel, Field
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 
 from src.graph.state import RAGState
+from src.llm.provider import is_rate_limit_error
+
+logger = logging.getLogger(__name__)
 
 _CRM_KEYWORDS_RE = re.compile(
     r"\b(deal|deals|opportunity|opportunities|pipeline|stage|acme|stark)\b",
@@ -109,18 +114,71 @@ Classify the domain of this message.""",
     return prompt | structured_llm
 
 
+def _parse_classifier_result(res, parser: PydanticOutputParser) -> str:
+    """Parse structured IntentClassification or raw AIMessage content safely without substring leaks."""
+    if isinstance(res, IntentClassification):
+        return res.domain
+    if isinstance(res, dict) and "domain" in res:
+        return str(res["domain"])
+    if hasattr(res, "domain") and getattr(res, "domain") in ("crm", "travel", "docs", "multi"):
+        return str(getattr(res, "domain"))
+
+    raw_content = getattr(res, "content", res)
+    if isinstance(raw_content, list):
+        raw_content = "".join(
+            b.get("text", "") if isinstance(b, dict) else str(b)
+            for b in raw_content
+        )
+    text = str(raw_content or "").strip()
+    if not text:
+        return "travel"
+
+    try:
+        parsed = parser.parse(text)
+        return parsed.domain
+    except Exception:
+        pass
+
+    json_match = re.search(r"\{[\s\S]*\}", text)
+    if json_match:
+        try:
+            obj = json.loads(json_match.group(0))
+            if isinstance(obj, dict) and obj.get("domain") in ("crm", "travel", "docs", "multi"):
+                return str(obj["domain"])
+        except Exception:
+            pass
+
+    return "travel"
+
+
+def _is_non_retryable_auth_or_rate_error(exc: Exception) -> bool:
+    """Propagate rate limit (429) and authentication/authorization errors instead of swallowing."""
+    if is_rate_limit_error(exc):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (401, 403, 429):
+        return True
+    name = type(exc).__name__.lower()
+    if any(k in name for k in ("authentication", "permission", "unauthorized", "ratelimit", "missingcredential")):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in ("401", "403", "unauthorized", "invalid api key", "api_key"))
+
+
 def build_orchestrator_graph(
     crm_graph,
     travel_graph,
     docs_graph,
     llm=None,
     checkpointer=None,
+    multi_graph=None,
 ):
     """
     Build and compile the multi-agent orchestrator graph.
 
     Wires classify_intent as the entry node and routes to whichever compiled
-    subgraph was classified, then to END.
+    subgraph was classified, then to END. When `multi_graph` is provided,
+    'multi' requests route to the combined-toolset specialist instead of dropping a domain.
     """
     if llm is None:
         from src.llm.provider import create_llm
@@ -135,49 +193,61 @@ def build_orchestrator_graph(
         )
 
     classifier_chain = build_intent_classifier(llm)
+    parser = PydanticOutputParser(pydantic_object=IntentClassification)
 
     async def classify_intent(state: RAGState, config: RunnableConfig = None) -> dict:
-        user_question = state.get("question") or ""
-        if not user_question:
-            messages = state.get("messages", [])
-            for m in reversed(messages):
-                if getattr(m, "type", "") in ("human", "user") or isinstance(m, HumanMessage):
-                    c = getattr(m, "content", "")
-                    if isinstance(c, list):
-                        c = " ".join([b.get("text", "") if isinstance(b, dict) else str(b) for b in c])
-                    user_question = str(c)
-                    break
+        messages = state.get("messages", [])
+        latest_human = ""
+        recent_turns: list[str] = []
+        for m in messages[-8:]:
+            mtype = getattr(m, "type", "")
+            c = getattr(m, "content", "")
+            if isinstance(c, list):
+                c = " ".join([b.get("text", "") if isinstance(b, dict) else str(b) for b in c])
+            text_val = str(c).strip()
+            if not text_val:
+                continue
+            if mtype in ("human", "user") or isinstance(m, HumanMessage):
+                latest_human = text_val
+                recent_turns.append(f"User: {text_val[:200]}")
+            elif mtype in ("ai", "assistant") or isinstance(m, AIMessage):
+                recent_turns.append(f"Assistant: {text_val[:200]}")
+
+        user_question = latest_human or (state.get("question") or "")
+        if len(recent_turns) > 1:
+            classifier_input = "\n".join(recent_turns[-6:])
+        else:
+            classifier_input = user_question
 
         try:
-            res = await classifier_chain.ainvoke({"question": user_question}, config=config)
-            if isinstance(res, IntentClassification):
-                domain = res.domain
-            elif isinstance(res, dict):
-                domain = res.get("domain", "travel")
-            elif hasattr(res, "domain"):
-                domain = getattr(res, "domain")
-            else:
-                domain = "travel"
-                for d in ["crm", "travel", "docs", "multi"]:
-                    if d in str(res).lower():
-                        domain = d
-                        break
-        except Exception:
+            res = await classifier_chain.ainvoke({"question": classifier_input}, config=config)
+            domain = _parse_classifier_result(res, parser)
+        except Exception as exc:
+            if _is_non_retryable_auth_or_rate_error(exc):
+                raise
+            logger.warning("Intent classification fallback to 'travel': %s", exc)
             domain = "travel"
 
         if domain == "multi":
-            resolved_domain = resolve_multi_priority(user_question)
+            if multi_graph is not None:
+                resolved_domain = "multi"
+            else:
+                resolved_domain = resolve_multi_priority(user_question)
         else:
             resolved_domain = domain if domain in ("crm", "travel", "docs") else "travel"
 
         return {"classified_domain": resolved_domain}
 
-    def route_after_classification(state: RAGState) -> Literal["crm_agent", "travel_agent", "docs_agent"]:
+    def route_after_classification(
+        state: RAGState,
+    ) -> Literal["crm_agent", "travel_agent", "docs_agent", "multi_agent"]:
         dom = state.get("classified_domain", "travel")
         if dom == "crm":
             return "crm_agent"
         if dom == "docs":
             return "docs_agent"
+        if dom == "multi" and multi_graph is not None:
+            return "multi_agent"
         return "travel_agent"
 
     builder = StateGraph(RAGState)
@@ -186,15 +256,21 @@ def build_orchestrator_graph(
     builder.add_node("travel_agent", travel_graph)
     builder.add_node("docs_agent", docs_graph)
 
+    edge_map = {
+        "crm_agent": "crm_agent",
+        "travel_agent": "travel_agent",
+        "docs_agent": "docs_agent",
+    }
+    if multi_graph is not None:
+        builder.add_node("multi_agent", multi_graph)
+        edge_map["multi_agent"] = "multi_agent"
+        builder.add_edge("multi_agent", END)
+
     builder.add_edge(START, "classify_intent")
     builder.add_conditional_edges(
         "classify_intent",
         route_after_classification,
-        {
-            "crm_agent": "crm_agent",
-            "travel_agent": "travel_agent",
-            "docs_agent": "docs_agent",
-        },
+        edge_map,
     )
     builder.add_edge("crm_agent", END)
     builder.add_edge("travel_agent", END)

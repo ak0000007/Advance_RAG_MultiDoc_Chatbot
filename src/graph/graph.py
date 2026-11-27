@@ -244,6 +244,7 @@ def build_rag_graph(
                 update["citation_verification"] = verification_summary
             else:
                 update["answer"] = raw_answer
+                update["citation_verification"] = None
 
         return update
 
@@ -288,6 +289,14 @@ def build_rag_graph(
         merged_configurable = {**existing, "write_count": write_count}
         if sf_username:
             merged_configurable["sf_username"] = sf_username
+        for ctx_key in ("tenant_id", "sf_user_id", "sf_role", "sf_org_id"):
+            ctx_val = existing.get(ctx_key) or state.get(ctx_key)
+            if ctx_val:
+                merged_configurable[ctx_key] = ctx_val
+        if "sf_auth_active" not in merged_configurable and (
+            existing.get("sf_user_id") or state.get("sf_user_id")
+        ):
+            merged_configurable["sf_auth_active"] = True
         merged_config = {
             **(config or {}),
             "configurable": merged_configurable,
@@ -322,14 +331,18 @@ def build_rag_graph(
     )
 
     if human_approval_node is not None:
-        # Approval path: tools → router → human_approval → agent
+        # Approval path: tools → router → human_approval → router (loops for parallel writes) → agent
         graph_builder.add_node("human_approval", human_approval_node)
         graph_builder.add_conditional_edges(
             "tools",
             _after_tool_router,
             {"human_approval": "human_approval", "agent": "agent"},
         )
-        graph_builder.add_edge("human_approval", "agent")
+        graph_builder.add_conditional_edges(
+            "human_approval",
+            _after_tool_router,
+            {"human_approval": "human_approval", "agent": "agent"},
+        )
     else:
         # No SF configured: direct tools → agent
         graph_builder.add_edge("tools", "agent")

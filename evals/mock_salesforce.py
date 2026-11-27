@@ -254,9 +254,20 @@ class MockSalesforceAsyncClient:
 
         for b in self.bookings:
             if b["Id"] == booking_id:
-                if "status" in update_fields:
-                    b["Status__c"] = update_fields["status"]
-                    b["status"] = update_fields["status"]
+                field_map = {
+                    "status": "Status__c",
+                    "numberOfTravelers": "Number_of_Travelers__c",
+                    "specialRequests": "Special_Requests__c",
+                    "purposeOfVisit": "Purpose_of_Visit__c",
+                    "internalNotes": "Internal_Notes__c",
+                    "travelStartDate": "Travel_Start_Date__c",
+                    "travelEndDate": "Travel_End_Date__c",
+                    "cancellationReason": "Cancellation_Reason__c",
+                    "cancellationTypes": "Cancellation_Types__c",
+                }
+                for camel, pascal in field_map.items():
+                    if camel in update_fields:
+                        b[pascal] = update_fields[camel]
                 b.update(update_fields)
                 return {
                     "isSuccess": True,
@@ -304,8 +315,21 @@ class MockSalesforceAsyncClient:
 
         for p in self.packages:
             if p["Id"] == package_id:
-                if "basePrice" in update_fields:
-                    p["Base_Price__c"] = update_fields["basePrice"]
+                field_map = {
+                    "name": "Name",
+                    "basePrice": "Base_Price__c",
+                    "maxCapacity": "Max_Capacity__c",
+                    "durationDays": "Duration_Days__c",
+                    "difficultyLevel": "Difficulty_Level__c",
+                    "minimumAge": "Minimum_Age__c",
+                    "packageType": "Package_Type__c",
+                    "inclusions": "Inclusions__c",
+                    "isActive": "Is_Active__c",
+                    "rating": "Rating__c",
+                }
+                for camel, pascal in field_map.items():
+                    if camel in update_fields:
+                        p[pascal] = update_fields[camel]
                 p.update(update_fields)
                 return {
                     "isSuccess": True,
@@ -373,9 +397,21 @@ class MockSalesforceAsyncClient:
 
         for pay in self.payments:
             if pay["Id"] == payment_id:
-                if "status" in update_fields:
-                    pay["Status__c"] = update_fields["status"]
-                    pay["status"] = update_fields["status"]
+                field_map = {
+                    "status": "Status__c",
+                    "amount": "Amount__c",
+                    "paymentDate": "Payment_Date__c",
+                    "method": "Method__c",
+                    "gateway": "Gateway__c",
+                    "transactionId": "Transaction_ID__c",
+                    "receiptNumber": "Receipt_Number__c",
+                    "failureReason": "Failure_Reason__c",
+                    "isRefund": "Is_Refund__c",
+                    "refundReference": "Refund_Reference__c",
+                }
+                for camel, pascal in field_map.items():
+                    if camel in update_fields:
+                        pay[pascal] = update_fields[camel]
                 pay.update(update_fields)
                 return {
                     "isSuccess": True,
@@ -401,11 +437,13 @@ class MockSalesforceAsyncClient:
         self,
         user_id: str,
         record_ids: list[str],
+        auth_username: Optional[str] = None,
     ) -> dict[str, bool]:
         self.call_history.append({
             "method": "check_user_record_access",
             "user_id": user_id,
             "record_ids": list(record_ids),
+            "auth_username": auth_username,
         })
         if self.simulate_record_access_exception:
             raise self.simulate_record_access_exception
@@ -414,4 +452,14 @@ class MockSalesforceAsyncClient:
         for rid in record_ids:
             result[rid] = self.user_record_access.get((user_id, rid), False)
         return result
+
+    async def aclose(self) -> None:
+        """No-op async close matching SalesforceAsyncClient lifecycle contract."""
+        return None
+
+    async def __aenter__(self) -> "MockSalesforceAsyncClient":
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        await self.aclose()
 

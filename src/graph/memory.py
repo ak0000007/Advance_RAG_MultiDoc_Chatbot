@@ -9,30 +9,50 @@ from typing import Optional
 from langchain_core.runnables import RunnableConfig
 
 _SHARED_POOL = None
+_SHARED_POOLS: dict[str, object] = {}
 
 
 def get_postgres_pool(postgres_url: Optional[str] = None):
     """
-    Return the shared AsyncConnectionPool singleton if postgres_url is configured.
+    Return a shared AsyncConnectionPool singleton keyed by postgres_url.
     Uses open=False so it can be instantiated in sync context and opened in async lifespan.
     """
     global _SHARED_POOL
     if not postgres_url:
         return None
-    if _SHARED_POOL is None:
+    pool = _SHARED_POOLS.get(postgres_url)
+    if pool is None:
         try:
             from psycopg_pool import AsyncConnectionPool
 
-            _SHARED_POOL = AsyncConnectionPool(
+            pool = AsyncConnectionPool(
                 conninfo=postgres_url,
                 min_size=1,
                 max_size=20,
                 open=False,
                 kwargs={"autocommit": True},
             )
+            _SHARED_POOLS[postgres_url] = pool
+            _SHARED_POOL = pool
         except ImportError:
             return None
-    return _SHARED_POOL
+    return pool
+
+
+async def close_postgres_pool(postgres_url: Optional[str] = None) -> None:
+    """Close and evict cached pool(s) so subsequent lifespans allocate a fresh openable pool."""
+    global _SHARED_POOL
+    if postgres_url:
+        pool = _SHARED_POOLS.pop(postgres_url, None)
+        if pool is not None:
+            await pool.close()
+        if _SHARED_POOL is pool:
+            _SHARED_POOL = None
+    else:
+        for pool in list(_SHARED_POOLS.values()):
+            await pool.close()
+        _SHARED_POOLS.clear()
+        _SHARED_POOL = None
 
 
 def resolve_checkpointer_backend(postgres_url: Optional[str] = None) -> tuple[str, Optional[str]]:

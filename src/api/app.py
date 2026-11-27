@@ -41,7 +41,7 @@ from src.telemetry import setup_langsmith
 setup_langsmith()
 
 from src.api.routes import router
-from src.api.dependencies import get_compiled_graph
+from src.api.dependencies import get_active_graph, get_compiled_graph
 
 
 @asynccontextmanager
@@ -78,8 +78,8 @@ async def lifespan(app: FastAPI):
 
     pool = get_db_pool()
     if pool is not None:
-        await pool.open()
         try:
+            await pool.open()
             await asyncio.wait_for(init_audit_table(pool), timeout=3.0)
         except Exception as exc:
             if settings.dev_mode:
@@ -89,14 +89,25 @@ async def lifespan(app: FastAPI):
 
     sf_client = get_salesforce_client()
 
-    graph = get_compiled_graph()
-    if hasattr(graph, "checkpointer") and hasattr(graph.checkpointer, "setup"):
+    if settings.deployment_mode == "hosted_byok":
+        from src.api.dependencies import warm_shared_singletons
+        from src.graph.memory import get_checkpointer
+        warm_shared_singletons()
+        checkpointer = get_checkpointer(settings.postgres_url)
+    elif settings.use_multi_agent_architecture:
+        graph = get_active_graph()
+        checkpointer = getattr(graph, "checkpointer", None)
+    else:
+        graph = get_compiled_graph()
+        checkpointer = getattr(graph, "checkpointer", None)
+
+    if checkpointer is not None and hasattr(checkpointer, "setup"):
         import inspect
         try:
-            if inspect.iscoroutinefunction(graph.checkpointer.setup):
-                await asyncio.wait_for(graph.checkpointer.setup(), timeout=3.0)
+            if inspect.iscoroutinefunction(checkpointer.setup):
+                await asyncio.wait_for(checkpointer.setup(), timeout=3.0)
             else:
-                graph.checkpointer.setup()
+                checkpointer.setup()
         except Exception as exc:
             if settings.dev_mode:
                 app_logger.warning("DEV_MODE: Checkpointer setup timed out/failed (%s). Ensure PostgreSQL is running.", exc)
@@ -105,9 +116,10 @@ async def lifespan(app: FastAPI):
     yield
 
     if pool is not None:
-        await pool.close()
+        from src.graph.memory import close_postgres_pool
+        await close_postgres_pool(settings.postgres_url)
 
-    if sf_client is not None:
+    if sf_client is not None and hasattr(sf_client, "aclose"):
         await sf_client.aclose()
 
 

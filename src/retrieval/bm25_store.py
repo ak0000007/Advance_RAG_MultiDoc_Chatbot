@@ -5,17 +5,20 @@ Uses BM25 (Okapi) scoring over pre-chunked LangChain Documents.
 Independent of any vector store — satisfies SRP and DIP.
 """
 
+import json
+import logging
 import math
-import pickle
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from langchain_core.documents import Document
 
+logger = logging.getLogger(__name__)
+
 
 class BM25Store:
     """
-    In-memory and pickle-persisted BM25 index over LangChain Documents.
+    In-memory and JSON-persisted BM25 index over LangChain Documents.
 
     Operates independently of the vector store.
     Consumers interact via `as_retriever()` which returns
@@ -71,38 +74,63 @@ class BM25Store:
     # ------------------------------------------------------------------
 
     def save(self, filepath: str | Path) -> None:
-        """Serialize BM25 index state to disk using pickle."""
+        """Serialize BM25 index state to disk safely using JSON (no pickle)."""
         path = Path(filepath)
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix.lower() == ".pkl":
+            logger.warning(
+                "BM25Store path '%s' uses deprecated .pkl extension; writing safe JSON format instead.",
+                path,
+            )
         payload = {
+            "version": 1,
             "k1": self.k1,
             "b": self.b,
-            "documents": self._documents,
-            "doc_freqs": self._doc_freqs,
-            "avg_dl": self._avg_dl,
-            "idf": self._idf,
-            "inverted_index": self._inverted_index,
+            "documents": [
+                {
+                    "page_content": doc.page_content,
+                    "metadata": doc.metadata,
+                    "id": getattr(doc, "id", None),
+                }
+                for doc in self._documents
+            ],
         }
-        with open(path, "wb") as f:
-            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
 
     @classmethod
     def load(cls, filepath: str | Path) -> "BM25Store":
-        """Deserialize BM25 index state from disk."""
+        """Deserialize BM25 index state from JSON and rebuild inverted index."""
         path = Path(filepath)
         if not path.exists():
             raise FileNotFoundError(f"BM25 index file not found at {path}")
 
-        with open(path, "rb") as f:
-            payload = pickle.load(f)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Refusing to load non-JSON BM25 index at '{path}' (pickle deserialization disabled for security). "
+                "Re-run 'python ingest.py' to rebuild in JSON format."
+            ) from exc
+
+        if not isinstance(payload, dict) or "documents" not in payload:
+            raise ValueError(f"Malformed BM25 JSON index at '{path}'.")
 
         store = cls(k1=payload.get("k1", 1.5), b=payload.get("b", 0.75))
-        store._documents = payload.get("documents", [])
-        store._doc_freqs = payload.get("doc_freqs", [])
-        store._avg_dl = payload.get("avg_dl", 0.0)
-        store._idf = payload.get("idf", {})
-        store._inverted_index = payload.get("inverted_index", {})
-        if not store._inverted_index and store._documents:
+        docs: list[Document] = []
+        for entry in payload.get("documents", []):
+            if not isinstance(entry, dict):
+                continue
+            doc_kwargs: dict = {
+                "page_content": entry.get("page_content", ""),
+                "metadata": entry.get("metadata") or {},
+            }
+            if entry.get("id") is not None:
+                doc_kwargs["id"] = entry["id"]
+            docs.append(Document(**doc_kwargs))
+        store._documents = docs
+        if store._documents:
             store._build_index()
         return store
 
@@ -169,6 +197,18 @@ class BM25Store:
         if not self._documents:
             return []
 
+        from src.config import settings
+        is_multi_tenant = getattr(settings, "deployment_mode", "solo") != "solo"
+        req_tenant = str((metadata_filter or {}).get("tenant_id") or "").strip()
+        if metadata_filter and metadata_filter.get("sf_auth_active"):
+            if not req_tenant:
+                return []
+        elif metadata_filter and "tenant_id" in metadata_filter:
+            if not req_tenant:
+                return []
+        elif is_multi_tenant and not req_tenant:
+            return []
+
         query_tokens = self._tokenize(query)
         if not query_tokens:
             return []
@@ -188,9 +228,8 @@ class BM25Store:
             if metadata_filter:
                 doc_meta = self._documents[idx].metadata
                 if metadata_filter.get("sf_auth_active"):
-                    # 1. Tenant pre-filter
-                    req_tenant = metadata_filter.get("tenant_id")
-                    if req_tenant and doc_meta.get("tenant_id") != req_tenant:
+                    # 1. Tenant pre-filter (req_tenant already validated non-empty above)
+                    if doc_meta.get("tenant_id") != req_tenant:
                         continue
 
                     # 2. Scope & role pre-filter:

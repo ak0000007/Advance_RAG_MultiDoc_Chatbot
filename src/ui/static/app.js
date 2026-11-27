@@ -255,6 +255,40 @@ function hideEmpty() {
   }
 }
 
+function setSafeMarkdown(el, text) {
+  if (!el) return;
+  if (window.marked && window.DOMPurify && typeof DOMPurify.sanitize === 'function' && typeof text === 'string') {
+    try {
+      el.innerHTML = DOMPurify.sanitize(marked.parse(text));
+      return;
+    } catch (err) {
+      // Fall through to safe textContent
+    }
+  }
+  el.textContent = typeof text === 'string' ? text : String(text ?? '');
+}
+
+function setTypingStatusMessage(typingBubble, statusMsg) {
+  if (!typingBubble) return;
+  typingBubble.textContent = '';
+
+  const span = document.createElement('span');
+  span.style.fontSize = '0.8rem';
+  span.style.opacity = '0.85';
+  span.style.marginRight = '8px';
+  span.textContent = `⚡ ${statusMsg}`;
+
+  const dots = document.createElement('div');
+  dots.className = 'typing-dots';
+  dots.style.display = 'inline-flex';
+  dots.appendChild(document.createElement('span'));
+  dots.appendChild(document.createElement('span'));
+  dots.appendChild(document.createElement('span'));
+
+  typingBubble.appendChild(span);
+  typingBubble.appendChild(dots);
+}
+
 function addMessage(role, text) {
   hideEmpty();
   const row = document.createElement('div');
@@ -272,16 +306,7 @@ function addMessage(role, text) {
   bubble.className = 'bubble';
 
   if (role === 'assistant') {
-    // Rich render via marked if available
-    if (window.marked && typeof text === 'string') {
-      try {
-        bubble.innerHTML = marked.parse(text);
-      } catch (err) {
-        bubble.textContent = text;
-      }
-    } else {
-      bubble.textContent = text;
-    }
+    setSafeMarkdown(bubble, text);
   } else {
     bubble.textContent = text;
   }
@@ -355,12 +380,30 @@ function renderCitations(bubble, citations) {
     chip.className = 'citation-chip';
     const title = c.title || c.source || `Document ${idx + 1}`;
     const pageText = (c.page !== null && c.page !== undefined) ? ` • p. ${c.page}` : '';
-    const chunkTag = c.chunk_id ? `<span class="chunk-badge">${c.chunk_id.slice(0, 8)}</span>` : '';
 
     if (c.snippet) {
       chip.setAttribute('title', c.snippet);
     }
-    chip.innerHTML = `<span class="citation-num">[${idx + 1}]</span> <span class="citation-title">${title}${pageText}</span> ${chunkTag}`;
+
+    const numSpan = document.createElement('span');
+    numSpan.className = 'citation-num';
+    numSpan.textContent = `[${idx + 1}]`;
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'citation-title';
+    titleSpan.textContent = `${title}${pageText}`;
+
+    chip.appendChild(numSpan);
+    chip.appendChild(document.createTextNode(' '));
+    chip.appendChild(titleSpan);
+
+    if (c.chunk_id) {
+      const badgeSpan = document.createElement('span');
+      badgeSpan.className = 'chunk-badge';
+      badgeSpan.textContent = String(c.chunk_id).slice(0, 8);
+      chip.appendChild(document.createTextNode(' '));
+      chip.appendChild(badgeSpan);
+    }
     chips.appendChild(chip);
   });
 
@@ -388,15 +431,46 @@ function renderTraceId(bubble, traceId) {
 function showApproval(payload) {
   interrupted = true;
   const displayName = payload.record_name || payload.opportunity_name || payload.record_id || payload.opportunity_id || '—';
-  const changeDetail = payload.new_status
-    ? `<div><strong>New Stage:</strong> <span style="background:rgba(245,158,11,0.15); color:#fbbf24; padding:2px 8px; border-radius:4px; font-weight:600;">${payload.new_status}</span></div>`
-    : '';
 
-  approvalDetails.innerHTML = `
-    <div style="margin-bottom: 6px;"><strong>Request:</strong> <span>${payload.message ?? 'Update requested'}</span></div>
-    <div style="margin-bottom: 6px;"><strong>Record:</strong> <span style="color:#fff; font-weight:600;">${displayName}</span></div>
-    ${changeDetail}
-  `;
+  approvalDetails.textContent = '';
+
+  const reqDiv = document.createElement('div');
+  reqDiv.style.marginBottom = '6px';
+  const reqLabel = document.createElement('strong');
+  reqLabel.textContent = 'Request: ';
+  const reqVal = document.createElement('span');
+  reqVal.textContent = payload.message ?? 'Update requested';
+  reqDiv.appendChild(reqLabel);
+  reqDiv.appendChild(reqVal);
+  approvalDetails.appendChild(reqDiv);
+
+  const recDiv = document.createElement('div');
+  recDiv.style.marginBottom = '6px';
+  const recLabel = document.createElement('strong');
+  recLabel.textContent = 'Record: ';
+  const recVal = document.createElement('span');
+  recVal.style.color = '#fff';
+  recVal.style.fontWeight = '600';
+  recVal.textContent = String(displayName);
+  recDiv.appendChild(recLabel);
+  recDiv.appendChild(recVal);
+  approvalDetails.appendChild(recDiv);
+
+  if (payload.new_status) {
+    const stageDiv = document.createElement('div');
+    const stageLabel = document.createElement('strong');
+    stageLabel.textContent = 'New Stage: ';
+    const stageVal = document.createElement('span');
+    stageVal.style.background = 'rgba(245,158,11,0.15)';
+    stageVal.style.color = '#fbbf24';
+    stageVal.style.padding = '2px 8px';
+    stageVal.style.borderRadius = '4px';
+    stageVal.style.fontWeight = '600';
+    stageVal.textContent = String(payload.new_status);
+    stageDiv.appendChild(stageLabel);
+    stageDiv.appendChild(stageVal);
+    approvalDetails.appendChild(stageDiv);
+  }
 
   approvalPanel.classList.add('visible');
   approvalPanel.scrollIntoView({ behavior: 'smooth' });
@@ -487,9 +561,7 @@ async function sendChat(question) {
       // onStatus
       (statusMsg) => {
         const typingBubble = document.querySelector('#typing-row .bubble');
-        if (typingBubble) {
-          typingBubble.innerHTML = `<span style="font-size:0.8rem; opacity:0.85; margin-right:8px;">⚡ ${statusMsg}</span><div class="typing-dots" style="display:inline-flex;"><span></span><span></span><span></span></div>`;
-        }
+        setTypingStatusMessage(typingBubble, statusMsg);
       },
       // onToken
       (chunk) => {
@@ -498,15 +570,7 @@ async function sendChat(question) {
           bubble = addMessage('assistant', '');
         }
         streamedText += chunk;
-        if (window.marked) {
-          try {
-            bubble.innerHTML = marked.parse(streamedText);
-          } catch {
-            bubble.textContent = streamedText;
-          }
-        } else {
-          bubble.textContent = streamedText;
-        }
+        setSafeMarkdown(bubble, streamedText);
         const viewport = chatWrap.closest('.chat-viewport') || chatWrap;
         viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
       },
@@ -524,15 +588,7 @@ async function sendChat(question) {
         if (!bubble && data.answer) {
           bubble = addMessage('assistant', data.answer);
         } else if (bubble && data.answer) {
-          if (window.marked) {
-            try {
-              bubble.innerHTML = marked.parse(data.answer);
-            } catch {
-              bubble.textContent = data.answer;
-            }
-          } else {
-            bubble.textContent = data.answer;
-          }
+          setSafeMarkdown(bubble, data.answer);
         }
         if (data.citations && data.citations.length > 0) {
           renderCitations(bubble, data.citations);
@@ -585,9 +641,7 @@ async function sendResume(decision) {
       // onStatus
       (statusMsg) => {
         const typingBubble = document.querySelector('#typing-row .bubble');
-        if (typingBubble) {
-          typingBubble.innerHTML = `<span style="font-size:0.8rem; opacity:0.85; margin-right:8px;">⚡ ${statusMsg}</span><div class="typing-dots" style="display:inline-flex;"><span></span><span></span><span></span></div>`;
-        }
+        setTypingStatusMessage(typingBubble, statusMsg);
       },
       // onToken
       (chunk) => {
@@ -597,15 +651,7 @@ async function sendResume(decision) {
           streamedText = `**[${decision}]** — `;
         }
         streamedText += chunk;
-        if (window.marked) {
-          try {
-            bubble.innerHTML = marked.parse(streamedText);
-          } catch {
-            bubble.textContent = streamedText;
-          }
-        } else {
-          bubble.textContent = streamedText;
-        }
+        setSafeMarkdown(bubble, streamedText);
         const viewport = chatWrap.closest('.chat-viewport') || chatWrap;
         viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
       },
@@ -621,15 +667,7 @@ async function sendResume(decision) {
           bubble = addMessage('assistant', `**[${decision}]** — ${data.answer}`);
         } else if (bubble && data.answer) {
           const finalMarkup = `**[${decision}]** — ${data.answer}`;
-          if (window.marked) {
-            try {
-              bubble.innerHTML = marked.parse(finalMarkup);
-            } catch {
-              bubble.textContent = finalMarkup;
-            }
-          } else {
-            bubble.textContent = finalMarkup;
-          }
+          setSafeMarkdown(bubble, finalMarkup);
         }
         if (data.citations && data.citations.length > 0) {
           renderCitations(bubble, data.citations);

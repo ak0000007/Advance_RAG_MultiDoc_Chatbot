@@ -55,28 +55,39 @@ def build_document_search_tool(
             else (getattr(config, "configurable", {}) or {})
         )
         tenant_id = conf.get("tenant_id")
+        tenant_id_str = str(tenant_id).strip() if tenant_id is not None else ""
         sf_auth_active = bool(conf.get("sf_auth_active", False))
         sf_user_id = conf.get("sf_user_id")
+        sf_username = conf.get("sf_username") or sf_user_id
         sf_role = conf.get("sf_role")
         sf_org_id = conf.get("sf_org_id", "default")
         trace_id = conf.get("trace_id")
+
+        # P0.4: Fail closed if tenant_id is missing or empty
+        if not tenant_id_str:
+            logger.warning("search_documents called without tenant_id; failing closed (trace_id=%s).", trace_id)
+            return "Access control error: missing tenant_id in request context."
+
+        # P0.3: Fail closed if SF record-level auth is active without an AccessResolver
+        if sf_auth_active and access_resolver is None:
+            logger.error("SF_AUTH active but access_resolver is None; failing closed (trace_id=%s).", trace_id)
+            return "Access control error: Salesforce record-level access resolver is unavailable."
 
         raw_filter = conf.get("metadata_filter")
         metadata_filter = dict(raw_filter) if isinstance(raw_filter, dict) else {}
 
         if sf_auth_active:
             metadata_filter["sf_auth_active"] = True
-            if tenant_id:
-                metadata_filter["tenant_id"] = str(tenant_id)
+            metadata_filter["tenant_id"] = tenant_id_str
             if sf_role:
                 metadata_filter["sf_role"] = str(sf_role)
             if sf_user_id:
                 metadata_filter["sf_user_id"] = str(sf_user_id)
         else:
-            if tenant_id and "tenant_id" not in metadata_filter:
-                metadata_filter["tenant_id"] = str(tenant_id)
+            if "tenant_id" not in metadata_filter or not str(metadata_filter.get("tenant_id") or "").strip():
+                metadata_filter["tenant_id"] = tenant_id_str
 
-        active_filter = metadata_filter if metadata_filter else None
+        active_filter = metadata_filter
         parser = PydanticOutputParser(pydantic_object=ChunkGrade)
 
         active_base = base_retriever or getattr(retriever, "base_retriever", retriever)
@@ -103,6 +114,7 @@ def build_document_search_tool(
                     account_ids=distinct_accounts,
                     org_id=sf_org_id,
                     trace_id=trace_id,
+                    auth_username=sf_username,
                 )
                 for doc, aid in account_docs:
                     if aid in readable:
@@ -166,12 +178,12 @@ def build_document_search_tool(
             async def _grade_single_chunk(document, idx: int):
                 xml_entry, _ = format_document_citation(document, idx)
                 chunk_text = getattr(document, "page_content", "") or str(document)
-                # Grader calls go to a third-party model provider: mask PII first.
-                chunk_text = scrub_text(chunk_text).text
+                # Grader calls go to a third-party model provider: always mask PII even in block mode.
+                chunk_text = scrub_text(chunk_text, mode="redact").text
                 try:
                     grade = await grader_llm.ainvoke(
                         {
-                            "question": scrub_text(query).text,
+                            "question": scrub_text(query, mode="redact").text,
                             "chunk": chunk_text,
                             "context": chunk_text,
                             "format_instructions": parser.get_format_instructions(),
@@ -246,8 +258,8 @@ def build_document_search_tool(
                 reason_summary = "; ".join(reasons[:3]) or "Retrieved chunks did not contain relevant information to answer the question."
                 current_query = await rewriter_chain.ainvoke(
                     {
-                        "question": query,
-                        "reason": reason_summary,
+                        "question": scrub_text(query, mode="redact").text,
+                        "reason": scrub_text(reason_summary, mode="redact").text,
                     }
                 )
 

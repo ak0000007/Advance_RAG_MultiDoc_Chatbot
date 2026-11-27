@@ -203,7 +203,10 @@ async def test_document_search_tool_outputs_formatted_citations():
     grader = MockSimpleGrader()
     tool = build_document_search_tool(retriever, grader, None, max_attempts=1)
 
-    result = await tool.ainvoke({"query": "What is meal allowance?"})
+    result = await tool.ainvoke(
+        {"query": "What is meal allowance?"},
+        config={"configurable": {"tenant_id": "default"}},
+    )
     assert '<document id="meal-policy-chunk-5" source="policies/meals.pdf" title="Per Diem Meal Policy" page="5">' in result
     assert "Meals up to $75/day eligible for reimbursement." in result
 

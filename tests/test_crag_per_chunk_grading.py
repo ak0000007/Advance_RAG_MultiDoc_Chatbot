@@ -78,7 +78,10 @@ async def test_parallel_chunk_grading_filters_irrelevant_chunks():
         max_attempts=2,
         irrelevance_threshold=0.8,
     )
-    result = await tool.ainvoke({"query": "What is the cancellation refund policy?"})
+    result = await tool.ainvoke(
+        {"query": "What is the cancellation refund policy?"},
+        config={"configurable": {"tenant_id": "default"}},
+    )
 
     assert "Gold members get 100% refund." in result
     assert "Cancellation within 24h incurs $50 fee." in result
@@ -131,7 +134,10 @@ async def test_tunable_retry_threshold_triggers_rewrite_when_exceeded():
         max_attempts=2,
         irrelevance_threshold=0.8,
     )
-    result = await tool.ainvoke({"query": "vague query"})
+    result = await tool.ainvoke(
+        {"query": "vague query"},
+        config={"configurable": {"tenant_id": "default"}},
+    )
 
     # Attempt 1 had 4/5 irrelevant (0.8 >= 0.8) -> triggered rewriter
     assert retriever.call_count == 2
@@ -176,7 +182,10 @@ async def test_tunable_threshold_respects_custom_setting():
         max_attempts=2,
         irrelevance_threshold=0.9,
     )
-    result = await tool.ainvoke({"query": "my query"})
+    result = await tool.ainvoke(
+        {"query": "my query"},
+        config={"configurable": {"tenant_id": "default"}},
+    )
 
     assert retriever.call_count == 1
     assert rewriter.call_count == 0
@@ -207,7 +216,10 @@ async def test_all_chunks_irrelevant_retries_and_graceful_fallback():
         max_attempts=2,
         irrelevance_threshold=0.8,
     )
-    result = await tool.ainvoke({"query": "impossible query"})
+    result = await tool.ainvoke(
+        {"query": "impossible query"},
+        config={"configurable": {"tenant_id": "default"}},
+    )
 
     assert retriever.call_count == 2
     assert rewriter.call_count == 1

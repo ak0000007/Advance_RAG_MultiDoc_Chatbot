@@ -30,10 +30,16 @@ from src.api.schemas import ChatRequest, ResumeRequest
 
 
 class FakeSnapshot:
-    def __init__(self, values=None, next_tasks=None):
+    def __init__(self, values=None, next_tasks=None, tasks=None):
+        from types import SimpleNamespace
         self.values = values or {}
         self.next = next_tasks or ()
-        self.tasks = []
+        if tasks is not None:
+            self.tasks = tasks
+        elif self.next:
+            self.tasks = [SimpleNamespace(interrupts=[SimpleNamespace(value={"__requires_approval__": True})])]
+        else:
+            self.tasks = []
 
 
 class FakeGraph:

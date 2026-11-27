@@ -227,12 +227,16 @@ def scrub_data(obj: Any, mode: str | None = None) -> tuple[Any, dict[str, int]]:
     Recursively scrub string values inside dicts/lists (e.g. an audit payload).
 
     Dict keys are treated as schema and preserved; only values are scrubbed.
+    When configured mode is 'block', internal/outbound scrubbing forces 'redact'
+    so durable payloads never store or emit raw PII.
     """
     findings: dict[str, int] = {}
+    resolved_mode = _active_mode(mode)
+    effective_mode = "redact" if resolved_mode == "block" else resolved_mode
 
     def _walk(value: Any) -> Any:
         if isinstance(value, str):
-            result = scrub_text(value, mode=mode)
+            result = scrub_text(value, mode=effective_mode)
             for kind, count in result.findings.items():
                 _count(findings, kind, count)
             return result.text

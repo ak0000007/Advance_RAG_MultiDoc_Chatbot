@@ -9,6 +9,7 @@ Queries UserRecordAccess for batch record permissions with:
 """
 
 import asyncio
+import inspect
 import logging
 import time
 from typing import Any, Callable, Optional, Set
@@ -61,6 +62,7 @@ class AccessResolver:
         account_ids: Set[str] | list[str],
         org_id: str = "default",
         trace_id: Optional[str] = None,
+        auth_username: Optional[str] = None,
     ) -> Set[str]:
         """
         Return the subset of account_ids for which user_id has read access.
@@ -102,36 +104,47 @@ class AccessResolver:
             for i in range(0, len(uncached_ids), self.batch_size)
         ]
 
-        async def _query_batch(batch: list[str]) -> dict[str, bool]:
+        async def _query_batch(batch: list[str]) -> tuple[dict[str, bool], bool]:
             async with self._semaphore:
                 try:
                     if hasattr(self.sf_client, "check_user_record_access"):
-                        return await self.sf_client.check_user_record_access(
-                            user_id=user_id,
-                            record_ids=batch,
-                        )
-                    # If client lacks method, fail closed
+                        fn = self.sf_client.check_user_record_access
+                        kwargs: dict[str, Any] = {
+                            "user_id": user_id,
+                            "record_ids": batch,
+                        }
+                        try:
+                            params = inspect.signature(fn).parameters
+                            if "auth_username" in params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                            ):
+                                kwargs["auth_username"] = auth_username
+                        except (TypeError, ValueError):
+                            pass
+                        return await fn(**kwargs), True
+                    # If client lacks method, fail closed without poisoning cache
                     logger.error(
                         "Salesforce client does not implement check_user_record_access. Failing closed for trace_id=%s",
                         trace_id,
                     )
-                    return {rid: False for rid in batch}
+                    return {rid: False for rid in batch}, False
                 except Exception as exc:
-                    # Fail-closed: Never leak access, log at ERROR without PII
+                    # Fail-closed: Never leak access and never cache transient outages
                     logger.error(
                         "Salesforce UserRecordAccess query failed for user (trace_id=%s): %s",
                         trace_id,
                         exc,
                         exc_info=False,
                     )
-                    return {rid: False for rid in batch}
+                    return {rid: False for rid in batch}, False
 
         batch_results = await asyncio.gather(*[_query_batch(c) for c in chunks])
 
         expires_at = now + self.cache_ttl
-        for res in batch_results:
+        for res, ok in batch_results:
             for aid, has_read in res.items():
-                self._cache[(org_id, user_id, aid)] = (has_read, expires_at)
+                if ok:
+                    self._cache[(org_id, user_id, aid)] = (has_read, expires_at)
                 if has_read:
                     readable.add(aid)
 

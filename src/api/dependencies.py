@@ -57,6 +57,80 @@ def get_salesforce_client() -> SalesforceAsyncClient | None:
 
 _DEFAULT_CLIENT = object()
 _DEFAULT_POOL = object()
+_ACCESS_RESOLVER_CACHE: dict[tuple[int, int], Any] = {}
+
+
+@lru_cache(maxsize=2)
+def get_shared_embeddings():
+    """Singleton BGEEmbeddings shared across all tenant graphs."""
+    return BGEEmbeddings().get_embeddings()
+
+
+@lru_cache(maxsize=4)
+def get_shared_qdrant_store(
+    qdrant_url: str | None,
+    api_key: str | None,
+    local_path: str = "./qdrant_data",
+) -> QdrantStore:
+    """Singleton QdrantStore shared across all tenant graphs (prevents local lock crashes)."""
+    embeddings = get_shared_embeddings()
+    if qdrant_url:
+        return QdrantStore(
+            embeddings=embeddings,
+            collection_name="multidoc_rag",
+            url=qdrant_url,
+            api_key=api_key,
+        )
+    return QdrantStore(
+        embeddings=embeddings,
+        collection_name="multidoc_rag",
+        path=local_path,
+    )
+
+
+@lru_cache(maxsize=4)
+def get_shared_bm25_store(bm25_store_path: str) -> BM25Store:
+    """Singleton BM25Store shared across all tenant graphs."""
+    bm25_path = Path(bm25_store_path)
+    if bm25_path.exists():
+        try:
+            return BM25Store.load(bm25_path)
+        except ValueError as exc:
+            import logging
+            logging.getLogger(__name__).warning("Failed to load BM25Store from %s: %s", bm25_path, exc)
+            return BM25Store()
+    legacy_pkl = bm25_path.with_suffix(".pkl")
+    if legacy_pkl.exists():
+        import logging
+        logging.getLogger(__name__).warning(
+            "Legacy pickle BM25 index found at '%s' while JSON index '%s' is missing. "
+            "Pickle loading is disabled; re-run 'python ingest.py' to generate JSON index.",
+            legacy_pkl,
+            bm25_path,
+        )
+    return BM25Store()
+
+
+@lru_cache(maxsize=2)
+def get_shared_reranker(model_name: str) -> CrossEncoderReranker:
+    """Singleton CrossEncoderReranker shared across all tenant graphs."""
+    return CrossEncoderReranker(model_name=model_name)
+
+
+def get_shared_access_resolver(sf_client: Any, cache_ttl_seconds: int):
+    """Return a singleton AccessResolver per Salesforce client instance."""
+    if not sf_client:
+        return None
+    key = (id(sf_client), int(cache_ttl_seconds))
+    resolver = _ACCESS_RESOLVER_CACHE.get(key)
+    if resolver is None:
+        from src.security.sf_access import AccessResolver
+        resolver = AccessResolver(
+            salesforce_client=sf_client,
+            cache_ttl_seconds=cache_ttl_seconds,
+        )
+        _ACCESS_RESOLVER_CACHE[key] = resolver
+    return resolver
 
 
 def _build_llm(cred: Any, structured_output: type | None = None) -> BaseChatModel:
@@ -92,9 +166,14 @@ def _prepare_core_dependencies(
         pool = _DEFAULT_POOL
 
     if credential is None:
-        from src.llm.credentials import resolve_credential
+        from src.llm.credentials import resolve_credential, MissingCredentialError
         try:
             credential = resolve_credential("default", None)
+        except MissingCredentialError:
+            if settings.deployment_mode == "hosted_byok" or not settings.operator_fallback_allowed:
+                if llm is None:
+                    raise
+            credential = None
         except Exception:
             credential = None
 
@@ -122,27 +201,13 @@ def _prepare_core_dependencies(
             structured_output=RetrievalGrade,
         )
 
-    bge = BGEEmbeddings()
-    embeddings = bge.get_embeddings()
-
-    if settings.qdrant_url:
-        qdrant_store = QdrantStore(
-            embeddings=embeddings,
-            collection_name="multidoc_rag",
-            url=settings.qdrant_url,
-            api_key=settings.qdrant_api_key.get_secret_value() if settings.qdrant_api_key else None,
-        )
-    else:
-        qdrant_store = QdrantStore(
-            embeddings=embeddings,
-            collection_name="multidoc_rag",
-            path="./qdrant_data",
-        )
-
-    if Path(settings.bm25_store_path).exists():
-        bm25_store = BM25Store.load(settings.bm25_store_path)
-    else:
-        bm25_store = BM25Store()
+    api_key_val = settings.qdrant_api_key.get_secret_value() if settings.qdrant_api_key else None
+    qdrant_store = get_shared_qdrant_store(
+        settings.qdrant_url,
+        api_key_val,
+        "./qdrant_data",
+    )
+    bm25_store = get_shared_bm25_store(settings.bm25_store_path)
 
     hybrid = HybridRetriever(
         retrievers=[
@@ -154,9 +219,7 @@ def _prepare_core_dependencies(
 
     reranker = None
     if settings.use_reranker:
-        reranker = CrossEncoderReranker(
-            model_name=settings.reranker_model_name,
-        )
+        reranker = get_shared_reranker(settings.reranker_model_name)
         retriever = reranker.wrap_retriever(
             hybrid.as_dynamic_retriever(),
             top_k=5,
@@ -170,13 +233,10 @@ def _prepare_core_dependencies(
     if sf_client is _DEFAULT_CLIENT:
         sf_client = get_salesforce_client()
 
-    access_resolver = None
-    if sf_client:
-        from src.security.sf_access import AccessResolver
-        access_resolver = AccessResolver(
-            salesforce_client=sf_client,
-            cache_ttl_seconds=settings.sf_access_cache_ttl_seconds,
-        )
+    access_resolver = get_shared_access_resolver(
+        sf_client,
+        settings.sf_access_cache_ttl_seconds,
+    )
 
     base_retriever = hybrid.as_dynamic_retriever()
 
@@ -259,7 +319,11 @@ def build_graph_with_client(
             tools.append(build_update_booking_tool(sf_client, settings.max_writes_per_session))
             tools.append(build_update_travel_package_tool(sf_client, settings.max_writes_per_session))
             tools.append(build_update_payment_tool(sf_client, settings.max_writes_per_session))
-            human_approval_node = build_human_approval_node(sf_client, pool=pool)
+            human_approval_node = build_human_approval_node(
+                sf_client,
+                pool=pool,
+                max_writes_per_session=settings.max_writes_per_session,
+            )
 
     graph = build_rag_graph(
         llm=llm,
@@ -311,7 +375,11 @@ def build_multi_agent_graph(
                     max_writes_per_session=settings.max_writes_per_session,
                 )
             )
-            crm_approval_node = build_human_approval_node(sf_client, pool=pool)
+            crm_approval_node = build_human_approval_node(
+                sf_client,
+                pool=pool,
+                max_writes_per_session=settings.max_writes_per_session,
+            )
 
     # 2. Travel Specialist Tools
     travel_tools = []
@@ -324,12 +392,28 @@ def build_multi_agent_graph(
             travel_tools.append(build_update_booking_tool(sf_client, settings.max_writes_per_session))
             travel_tools.append(build_update_travel_package_tool(sf_client, settings.max_writes_per_session))
             travel_tools.append(build_update_payment_tool(sf_client, settings.max_writes_per_session))
-            travel_approval_node = build_human_approval_node(sf_client, pool=pool)
+            travel_approval_node = build_human_approval_node(
+                sf_client,
+                pool=pool,
+                max_writes_per_session=settings.max_writes_per_session,
+            )
 
     # 3. Docs Specialist Tools
     docs_tools = [qdrant_tool]
 
-    # Build the 3 specialist subgraphs using build_rag_graph
+    # 4. Combined Multi-Domain Specialist (prevents dropping secondary domain on 'multi')
+    multi_tools = docs_tools + crm_tools + travel_tools
+    multi_approval_node = (
+        build_human_approval_node(
+            sf_client,
+            pool=pool,
+            max_writes_per_session=settings.max_writes_per_session,
+        )
+        if (sf_client and settings.writes_enabled)
+        else None
+    )
+
+    # Build the 3 specialist subgraphs + combined multi-domain graph using build_rag_graph
     crm_graph = build_rag_graph(
         llm=llm,
         tools=crm_tools,
@@ -354,12 +438,20 @@ def build_multi_agent_graph(
         system_prompt=DOCS_SYSTEM_PROMPT,
     )
 
+    multi_graph = build_rag_graph(
+        llm=llm,
+        tools=multi_tools,
+        checkpointer=checkpointer,
+        human_approval_node=multi_approval_node,
+    )
+
     return build_orchestrator_graph(
         crm_graph=crm_graph,
         travel_graph=travel_graph,
         docs_graph=docs_graph,
         llm=llm,
         checkpointer=checkpointer,
+        multi_graph=multi_graph,
     )
 
 
@@ -385,6 +477,19 @@ def get_graph_for_tenant(
         force_single_agent=not use_multi_agent,
         credential=cred,
     )
+
+
+def warm_shared_singletons() -> None:
+    """
+    Warm tenant-agnostic retrieval singletons without constructing an operator LLM.
+    Safe to call at startup in hosted_byok mode where global LLM keys are forbidden.
+    """
+    get_shared_embeddings()
+    get_shared_bm25_store(settings.bm25_store_path)
+    api_key_val = settings.qdrant_api_key.get_secret_value() if settings.qdrant_api_key else None
+    get_shared_qdrant_store(settings.qdrant_url, api_key_val, "./qdrant_data")
+    if settings.use_reranker:
+        get_shared_reranker(settings.reranker_model_name)
 
 
 @lru_cache

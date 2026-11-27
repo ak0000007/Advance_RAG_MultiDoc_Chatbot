@@ -7,10 +7,11 @@ UPDATE tools — require human approval before DML (same pattern as opportunity 
 
 import json
 import re
-from typing import Optional
+from typing import Any, Optional
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 
+from src.security.pii import scrub_text
 from src.write_guards import single_record_guard, bulk_intent_guard, session_write_cap
 
 _BOOKING_DISPLAY = "booking"
@@ -20,55 +21,65 @@ _PAYMENT_DISPLAY = "payment"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _sanitize_field(val: Any, max_len: int = 200) -> str:
+    """Strip control characters, redact PII, escape XML fence tags, and cap length."""
+    if val is None:
+        return ""
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", str(val))
+    clean = scrub_text(clean, mode="redact").text
+    clean = clean.replace("<", "&lt;").replace(">", "&gt;")
+    return clean[:max_len]
+
+
 def _fmt_booking(b: dict) -> str:
     parts = []
-    if b.get("Id"):           parts.append(f"ID: {b['Id']}")
-    if b.get("Name"):         parts.append(f"Booking: {b['Name']}")
-    if b.get("Status__c"):    parts.append(f"Status: {b['Status__c']}")
-    if b.get("Booking_Date__c"): parts.append(f"Date: {b['Booking_Date__c']}")
-    if b.get("Destination__c"):  parts.append(f"Dest: {b['Destination__c']}")
-    if b.get("Total_Amount__c"): parts.append(f"Total: ₹{b['Total_Amount__c']}")
-    if b.get("Paid_Amount__c"):  parts.append(f"Paid: ₹{b['Paid_Amount__c']}")
-    if b.get("Balance_Due__c"):  parts.append(f"Balance: ₹{b['Balance_Due__c']}")
-    if b.get("Number_of_Travelers__c"): parts.append(f"Travelers: {b['Number_of_Travelers__c']}")
-    if b.get("Travel_Start_Date__c"):   parts.append(f"Start: {b['Travel_Start_Date__c']}")
-    if b.get("Travel_End_Date__c"):     parts.append(f"End: {b['Travel_End_Date__c']}")
+    if b.get("Id"):           parts.append(f"ID: {_sanitize_field(b['Id'], 32)}")
+    if b.get("Name"):         parts.append(f"Booking: {_sanitize_field(b['Name'])}")
+    if b.get("Status__c"):    parts.append(f"Status: {_sanitize_field(b['Status__c'])}")
+    if b.get("Booking_Date__c"): parts.append(f"Date: {_sanitize_field(b['Booking_Date__c'], 40)}")
+    if b.get("Destination__c"):  parts.append(f"Dest: {_sanitize_field(b['Destination__c'])}")
+    if b.get("Total_Amount__c") is not None: parts.append(f"Total: ₹{_sanitize_field(b['Total_Amount__c'], 32)}")
+    if b.get("Paid_Amount__c") is not None:  parts.append(f"Paid: ₹{_sanitize_field(b['Paid_Amount__c'], 32)}")
+    if b.get("Balance_Due__c") is not None:  parts.append(f"Balance: ₹{_sanitize_field(b['Balance_Due__c'], 32)}")
+    if b.get("Number_of_Travelers__c") is not None: parts.append(f"Travelers: {_sanitize_field(b['Number_of_Travelers__c'], 16)}")
+    if b.get("Travel_Start_Date__c"):   parts.append(f"Start: {_sanitize_field(b['Travel_Start_Date__c'], 40)}")
+    if b.get("Travel_End_Date__c"):     parts.append(f"End: {_sanitize_field(b['Travel_End_Date__c'], 40)}")
     pkg = b.get("Travel_Package__r") or {}
-    if pkg.get("Name"):        parts.append(f"Package: {pkg['Name']}")
+    if pkg.get("Name"):        parts.append(f"Package: {_sanitize_field(pkg['Name'])}")
     contact = b.get("Contact__r") or {}
-    if contact.get("Name"):    parts.append(f"Contact: {contact['Name']}")
+    if contact.get("Name"):    parts.append(f"Contact: {_sanitize_field(contact['Name'])}")
     return " | ".join(parts)
 
 
 def _fmt_package(p: dict) -> str:
     parts = []
-    if p.get("Id"):              parts.append(f"ID: {p['Id']}")
-    if p.get("Name"):            parts.append(f"Package: {p['Name']}")
-    if p.get("Package_Type__c"): parts.append(f"Type: {p['Package_Type__c']}")
-    if p.get("Destination__r"): parts.append(f"Dest: {p['Destination__r'].get('Name', p.get('Destination__c', ''))}")
-    if p.get("Base_Price__c"):  parts.append(f"Price: ₹{p['Base_Price__c']}")
-    if p.get("Duration_Days__c"): parts.append(f"Days: {p['Duration_Days__c']}")
-    if p.get("Max_Capacity__c"):  parts.append(f"Capacity: {p['Max_Capacity__c']}")
-    if p.get("Difficulty_Level__c"): parts.append(f"Difficulty: {p['Difficulty_Level__c']}")
-    if p.get("Rating__c"):        parts.append(f"Rating: {p['Rating__c']}")
+    if p.get("Id"):              parts.append(f"ID: {_sanitize_field(p['Id'], 32)}")
+    if p.get("Name"):            parts.append(f"Package: {_sanitize_field(p['Name'])}")
+    if p.get("Package_Type__c"): parts.append(f"Type: {_sanitize_field(p['Package_Type__c'])}")
+    if p.get("Destination__r"): parts.append(f"Dest: {_sanitize_field(p['Destination__r'].get('Name', p.get('Destination__c', '')))}")
+    if p.get("Base_Price__c") is not None:  parts.append(f"Price: ₹{_sanitize_field(p['Base_Price__c'], 32)}")
+    if p.get("Duration_Days__c") is not None: parts.append(f"Days: {_sanitize_field(p['Duration_Days__c'], 16)}")
+    if p.get("Max_Capacity__c") is not None:  parts.append(f"Capacity: {_sanitize_field(p['Max_Capacity__c'], 16)}")
+    if p.get("Difficulty_Level__c"): parts.append(f"Difficulty: {_sanitize_field(p['Difficulty_Level__c'])}")
+    if p.get("Rating__c") is not None:        parts.append(f"Rating: {_sanitize_field(p['Rating__c'], 16)}")
     active = p.get("Is_Active__c")
-    if active is not None:        parts.append(f"Active: {active}")
+    if active is not None:        parts.append(f"Active: {_sanitize_field(active, 16)}")
     return " | ".join(parts)
 
 
 def _fmt_payment(p: dict) -> str:
     parts = []
-    if p.get("Id"):           parts.append(f"ID: {p['Id']}")
-    if p.get("Name"):         parts.append(f"Payment: {p['Name']}")
-    if p.get("Status__c"):    parts.append(f"Status: {p['Status__c']}")
-    if p.get("Amount__c"):    parts.append(f"Amount: ₹{p['Amount__c']}")
-    if p.get("Payment_Date__c"): parts.append(f"Date: {p['Payment_Date__c']}")
-    if p.get("Method__c"):    parts.append(f"Method: {p['Method__c']}")
-    if p.get("Gateway__c"):   parts.append(f"Gateway: {p['Gateway__c']}")
-    if p.get("Transaction_ID__c"): parts.append(f"TxnID: {p['Transaction_ID__c']}")
+    if p.get("Id"):           parts.append(f"ID: {_sanitize_field(p['Id'], 32)}")
+    if p.get("Name"):         parts.append(f"Payment: {_sanitize_field(p['Name'])}")
+    if p.get("Status__c"):    parts.append(f"Status: {_sanitize_field(p['Status__c'])}")
+    if p.get("Amount__c") is not None:    parts.append(f"Amount: ₹{_sanitize_field(p['Amount__c'], 32)}")
+    if p.get("Payment_Date__c"): parts.append(f"Date: {_sanitize_field(p['Payment_Date__c'], 40)}")
+    if p.get("Method__c"):    parts.append(f"Method: {_sanitize_field(p['Method__c'])}")
+    if p.get("Gateway__c"):   parts.append(f"Gateway: {_sanitize_field(p['Gateway__c'])}")
+    if p.get("Transaction_ID__c"): parts.append(f"TxnID: {_sanitize_field(p['Transaction_ID__c'])}")
     if p.get("Is_Refund__c"): parts.append("REFUND")
     bk = p.get("Booking__r") or {}
-    if bk.get("Name"):        parts.append(f"Booking: {bk['Name']}")
+    if bk.get("Name"):        parts.append(f"Booking: {_sanitize_field(bk['Name'])}")
     return " | ".join(parts)
 
 
@@ -114,9 +125,9 @@ def build_get_booking_tool(salesforce_client):
             if isinstance(data, list):
                 lines = [f"Found {len(data)} booking(s):"]
                 lines += [_fmt_booking(b) for b in data]
-                return "\n".join(lines)
+                return "<crm_records>\n" + "\n".join(lines) + "\n</crm_records>"
 
-            return f"Booking Details:\n{_fmt_booking(data)}"
+            return f"Booking Details:\n<crm_records>\n{_fmt_booking(data)}\n</crm_records>"
         except Exception as e:
             return f"Failed to retrieve booking(s): {str(e)}"
 
@@ -158,8 +169,8 @@ def build_get_travel_packages_tool(salesforce_client):
             if isinstance(data, list):
                 lines = [f"Found {len(data)} active travel package(s):"]
                 lines += [_fmt_package(p) for p in data]
-                return "\n".join(lines)
-            return f"Travel Package:\n{_fmt_package(data)}"
+                return "<crm_records>\n" + "\n".join(lines) + "\n</crm_records>"
+            return f"Travel Package:\n<crm_records>\n{_fmt_package(data)}\n</crm_records>"
         except Exception as e:
             return f"Failed to retrieve travel packages: {str(e)}"
 
@@ -210,8 +221,8 @@ def build_get_payments_tool(salesforce_client):
             if isinstance(data, list):
                 lines = [f"Found {len(data)} payment(s):"]
                 lines += [_fmt_payment(p) for p in data]
-                return "\n".join(lines)
-            return f"Payment Details:\n{_fmt_payment(data)}"
+                return "<crm_records>\n" + "\n".join(lines) + "\n</crm_records>"
+            return f"Payment Details:\n<crm_records>\n{_fmt_payment(data)}\n</crm_records>"
         except Exception as e:
             return f"Failed to retrieve payments: {str(e)}"
 
