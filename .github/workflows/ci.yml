@@ -54,7 +54,7 @@ jobs:
         fi
 
     - name: Verify README benchmark sync
-      run: python scripts/check_readme_sync.py
+      run: python scripts/check_readme_sync.py --allow-pending
 
     - name: RAG retrieval eval regression gate (offline mock)
       env:

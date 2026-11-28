@@ -34,7 +34,7 @@ class QdrantStore:
                     self.vector_store = QdrantVectorStore.construct_instance(
                         embedding=embeddings,
                         collection_name=collection_name,
-                        client_options={"url": url, "api_key": api_key, "timeout": 2.0},
+                        client_options={"url": url, "api_key": api_key, "timeout": 5.0},
                     )
                     self.vector_store.client.get_collections()
                     connected = True

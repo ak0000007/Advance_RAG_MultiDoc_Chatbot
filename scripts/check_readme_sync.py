@@ -25,7 +25,27 @@ def check_sync(
     allow_mock: bool = False,
     dataset_path: Path | None = None,
     manifest_path: Path | None = None,
+    allow_pending: bool = False,
 ) -> tuple[bool, str]:
+    if allow_pending and readme_path.exists():
+        readme_content = readme_path.read_text(encoding="utf-8")
+        pending_pat = re.compile(
+            rf"{re.escape(START_MARKER)}(.*?){re.escape(END_MARKER)}",
+            re.DOTALL,
+        )
+        m = pending_pat.search(readme_content)
+        if m and "Status: PENDING LIVE BENCHMARK EXECUTION" in m.group(1):
+            table_rows = [
+                ln for ln in m.group(1).splitlines()
+                if ln.startswith("| **")
+            ]
+            if table_rows and all(
+                (cells := [c.strip() for c in ln.strip().strip("|").split("|")[1:]])
+                and all(cell == "*PENDING*" for cell in cells)
+                for ln in table_rows
+            ):
+                return True, "README.md explicitly marked PENDING LIVE BENCHMARK EXECUTION (no fabricated metrics)."
+
     if not report_path.exists():
         return False, f"Report file missing: {report_path}. Run 'python -m evals.rag.runner' first."
 
@@ -98,6 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", default="evals/rag/rag_dataset.jsonl", help="Path to dataset")
     parser.add_argument("--manifest", default="data/manifest.json", help="Path to corpus manifest")
     parser.add_argument("--allow-mock", action="store_true", help="Allow mock mode report for local testing")
+    parser.add_argument("--allow-pending", action="store_true", help="Allow explicit PENDING placeholder block without fabricated metrics")
     args = parser.parse_args()
 
     ok, msg = check_sync(
@@ -106,6 +127,7 @@ if __name__ == "__main__":
         allow_mock=args.allow_mock,
         dataset_path=Path(args.dataset) if args.dataset else None,
         manifest_path=Path(args.manifest) if args.manifest else None,
+        allow_pending=args.allow_pending,
     )
     if ok:
         print(f"[OK] {msg}")

@@ -399,9 +399,9 @@ def run_evaluation(
         for case in cases
     ]
 
-    # Warm-up pass across all queries (discarded from benchmark timing)
-    print(f"\n[Warmup] Running discarded warmup pass across all queries ({mode.upper()})...", flush=True)
-    for c in cases:
+    # Warm-up pass across first 2 queries (discarded from benchmark timing)
+    print(f"\n[Warmup] Running discarded warmup pass ({mode.upper()})...", flush=True)
+    for c in cases[:2]:
         wq = c["query"]
         for p_name in pipeline_names:
             try:
@@ -649,7 +649,11 @@ def run_evaluation(
         "device": device_str,
         "device_name": device_name,
         "embedding_model": "BAAI/bge-m3" if not mock_mode else "mock-embedding",
-        "reranker_model": "BAAI/bge-reranker-v2-m3" if not mock_mode else "mock-reranker",
+        "reranker_model": (
+            __import__("src.config", fromlist=["settings"]).settings.reranker_model_name
+            if not mock_mode
+            else "mock-reranker"
+        ),
         "corpus_chunks_count": corpus_chunk_count,
         "corpus_chunk_count": corpus_chunk_count,
         "corpus_manifest_sha256": corpus_manifest_sha256,

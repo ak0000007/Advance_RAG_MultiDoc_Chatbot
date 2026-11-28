@@ -109,3 +109,30 @@ def test_check_sync_fails_on_stale_hash_or_count(tmp_path):
     assert ok is False
     assert "CASE COUNT MISMATCH" in msg
 
+
+def test_check_sync_allow_pending(tmp_path):
+    readme_file = tmp_path / "README.md"
+    report_file = tmp_path / "missing_report.json"
+
+    # Positive: explicit PENDING placeholder with *PENDING* cells passes when allow_pending=True
+    readme_file.write_text(
+        f"{START_MARKER}\n"
+        "#### Empirical Retrieval Benchmark Results (Status: PENDING LIVE BENCHMARK EXECUTION)\n"
+        "| **Dense Only** | *PENDING* | *PENDING* |\n"
+        f"{END_MARKER}\n",
+        encoding="utf-8",
+    )
+    ok, _ = check_sync(readme_file, report_file, allow_pending=True)
+    assert ok is True
+
+    # Negative: numeric values mixed into a PENDING block must NOT bypass sync validation
+    readme_file.write_text(
+        f"{START_MARKER}\n"
+        "#### Empirical Retrieval Benchmark Results (Status: PENDING LIVE BENCHMARK EXECUTION)\n"
+        "| **Dense Only** | 0.990 | *PENDING* |\n"
+        f"{END_MARKER}\n",
+        encoding="utf-8",
+    )
+    ok, _ = check_sync(readme_file, report_file, allow_pending=True)
+    assert ok is False
+
