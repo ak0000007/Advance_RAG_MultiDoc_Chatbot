@@ -82,6 +82,8 @@ class Settings(BaseSettings):
     # Rate Limiting & Cost Governance
     rate_limit_enabled: bool = False
     rate_limit_requests_per_minute: int = 60
+    rate_limit_backend: Literal["memory", "postgres", "redis"] = "memory"
+    rate_limit_redis_url: str | None = None
     max_streaming_tokens: int = 4096
 
     # Multi-agent architecture toggle: routes through orchestrator + 3 specialist subgraphs

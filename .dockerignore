@@ -1,7 +1,6 @@
 # Secrets & Environment
 .env
 .env.*
-!.env.example
 secrets/
 *.key
 *.pem
@@ -10,8 +9,11 @@ secrets/
 
 # Local Databases & Vector Storage
 postgres_storage/
+postgres_storage
 qdrant_storage/
+qdrant_storage
 qdrant_data/
+qdrant_data
 local_test_qdrant*/
 vector_stores/
 *.db
@@ -34,5 +36,5 @@ __pycache__/
 Explaination/
 Explanation/
 tests/test_report.html
-*.html
-!src/ui/static/*.html
+docs/
+TRAVEL_PROJECT_ARCHITECTURE_SUMMARY.md

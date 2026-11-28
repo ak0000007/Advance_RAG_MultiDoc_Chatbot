@@ -234,3 +234,104 @@ def test_upstream_model_rate_limit_returns_429():
 
     finally:
         app.dependency_overrides.pop(get_active_graph, None)
+
+
+# ── 4. Multi-Worker Rate Limiter Backends (Postgres & Redis) ────────────────
+
+@pytest.mark.asyncio
+async def test_postgres_rate_limiter_falls_back_when_no_pool():
+    from src.api.rate_limiter import PostgresSlidingWindowRateLimiter
+
+    limiter = PostgresSlidingWindowRateLimiter(requests_per_minute=2, enabled=True, pool=None)
+    with patch("src.api.dependencies.get_db_pool", return_value=None):
+        await limiter.acquire("t1:u1")
+        await limiter.acquire("t1:u1")
+        with pytest.raises(HTTPException) as exc_info:
+            await limiter.acquire("t1:u1")
+        assert exc_info.value.status_code == 429
+        assert "X-RateLimit-Reset" in exc_info.value.headers
+
+
+@pytest.mark.asyncio
+async def test_postgres_rate_limiter_live_multi_worker_enforcement():
+    from psycopg_pool import AsyncConnectionPool
+    from src.audit.migrations import run_migrations
+    from src.api.rate_limiter import PostgresSlidingWindowRateLimiter
+
+    if not settings.postgres_url:
+        pytest.skip("PostgreSQL not configured.")
+
+    pool = AsyncConnectionPool(
+        conninfo=settings.postgres_url,
+        min_size=1,
+        max_size=4,
+        open=False,
+        timeout=3.0,
+        kwargs={"autocommit": True},
+    )
+    try:
+        await pool.open(wait=True, timeout=3.0)
+        await run_migrations(pool)
+    except Exception as exc:
+        await pool.close()
+        pytest.skip(f"PostgreSQL unreachable in sandbox/test env: {exc}")
+
+    test_key = f"multiworker:{int(time.time() * 1000)}"
+    try:
+        # Two independent limiter instances simulate two Uvicorn worker processes
+        worker_a = PostgresSlidingWindowRateLimiter(requests_per_minute=2, enabled=True, pool=pool)
+        worker_b = PostgresSlidingWindowRateLimiter(requests_per_minute=2, enabled=True, pool=pool)
+        await worker_a.areset(test_key)
+
+        assert await worker_a.acquire(test_key) == 1
+        assert await worker_b.acquire(test_key) == 0
+
+        # 3rd request arriving on Worker A hits shared 429 limit
+        with pytest.raises(HTTPException) as exc_info:
+            await worker_a.acquire(test_key)
+        assert exc_info.value.status_code == 429
+        assert abs(int(exc_info.value.headers["X-RateLimit-Reset"]) - int(time.time())) < 120
+    finally:
+        await PostgresSlidingWindowRateLimiter(requests_per_minute=2, enabled=True, pool=pool).areset(test_key)
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_rate_limiter_lua_and_configure_selector():
+    from src.api.rate_limiter import (
+        PostgresSlidingWindowRateLimiter,
+        RedisSlidingWindowRateLimiter,
+        SlidingWindowRateLimiter,
+    )
+
+    class _FakeRedisClient:
+        def __init__(self):
+            self.calls = 0
+
+        def register_script(self, lua_src):
+            async def _run(keys, args):
+                self.calls += 1
+                limit = int(args[2])
+                if self.calls <= limit:
+                    return [1, limit - self.calls, 0]
+                return [0, 0, 42]
+
+            return _run
+
+    limiter = RedisSlidingWindowRateLimiter(
+        requests_per_minute=2,
+        enabled=True,
+        client=_FakeRedisClient(),
+    )
+    assert await limiter.acquire("tenantX:user1") == 1
+    assert await limiter.acquire("tenantX:user1") == 0
+    with pytest.raises(HTTPException) as exc_info:
+        await limiter.acquire("tenantX:user1")
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers["Retry-After"] == "42"
+    assert abs(int(exc_info.value.headers["X-RateLimit-Reset"]) - int(time.time())) < 120
+
+    assert isinstance(configure(10, True, backend="memory"), SlidingWindowRateLimiter)
+    assert isinstance(configure(10, True, backend="postgres"), PostgresSlidingWindowRateLimiter)
+    assert isinstance(configure(10, True, backend="redis", redis_url="redis://localhost:6379"), RedisSlidingWindowRateLimiter)
+    configure(60, False, backend="memory")

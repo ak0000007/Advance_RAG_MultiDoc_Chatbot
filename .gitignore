@@ -62,6 +62,7 @@ scratch/
 .agents/
 .github/context-mode/
 function-documentation-and-file-manager/
+TRAVEL_PROJECT_ARCHITECTURE_SUMMARY.md
 
 # Generated HTML documentation (kept locally on system, never committed to git)
 docs/*.html

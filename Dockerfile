@@ -13,7 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY src/ ./src/
+COPY migrations/ ./migrations/
+COPY ingest.py pyproject.toml ./
 
 EXPOSE 8000
 

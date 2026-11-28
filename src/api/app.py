@@ -71,11 +71,6 @@ async def lifespan(app: FastAPI):
     from src.audit.log import init_audit_table
     from src.api.rate_limiter import configure as configure_rate_limiter
 
-    configure_rate_limiter(
-        requests_per_minute=settings.rate_limit_requests_per_minute,
-        enabled=settings.rate_limit_enabled,
-    )
-
     pool = get_db_pool()
     if pool is not None:
         try:
@@ -86,6 +81,14 @@ async def lifespan(app: FastAPI):
                 app_logger.warning("DEV_MODE: PostgreSQL connection or migration timed out/failed (%s). Ensure PostgreSQL is running ('docker compose up -d postgres').", exc)
             else:
                 raise
+
+    configure_rate_limiter(
+        requests_per_minute=settings.rate_limit_requests_per_minute,
+        enabled=settings.rate_limit_enabled,
+        backend=settings.rate_limit_backend,
+        pool=pool,
+        redis_url=settings.rate_limit_redis_url,
+    )
 
     sf_client = get_salesforce_client()
 

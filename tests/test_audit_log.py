@@ -313,9 +313,10 @@ def test_metrics_endpoint():
 
 @pytest.mark.asyncio
 async def test_audit_api_endpoint():
-    """Verify GET /audit/{thread_id} endpoint returns scoped audit logs and enforces user isolation."""
+    """Verify GET /audit/{thread_id} endpoint returns scoped audit logs and enforces owner isolation."""
+    from types import SimpleNamespace
     from src.api.app import app
-    from src.api.dependencies import get_db_pool
+    from src.api.dependencies import get_active_graph, get_db_pool
     from src.api.routes import _verify_auth_and_get_user
 
     async with get_test_pool() as db_pool:
@@ -334,11 +335,20 @@ async def test_audit_api_endpoint():
             proposed_payload={"discount": 10},
         )
 
+        class _MockGraph:
+            async def aget_state(self, config, subgraphs=True):
+                return SimpleNamespace(
+                    values={"owner_user_id": sf_user, "owner_tenant_id": "default"},
+                    tasks=[],
+                    next=(),
+                )
+
         app.dependency_overrides[get_db_pool] = lambda: db_pool
+        app.dependency_overrides[get_active_graph] = lambda: _MockGraph()
         app.dependency_overrides[_verify_auth_and_get_user] = lambda: sf_user
         try:
             client = TestClient(app)
-            # 1. Authenticated user sees their own audit records
+            # 1. Authenticated owner sees their own audit records
             response = client.get(f"/audit/{thread_id}")
             assert response.status_code == 200
             data = response.json()
@@ -346,11 +356,11 @@ async def test_audit_api_endpoint():
             assert data[0]["record_name"] == "Package Gold"
             assert data[0]["sf_username"] == sf_user
 
-            # 2. Another authenticated user on same thread sees nothing (isolation)
+            # 2. Another authenticated user on same thread is blocked with 404 (IDOR protection)
             app.dependency_overrides[_verify_auth_and_get_user] = lambda: other_user
             response_other = client.get(f"/audit/{thread_id}")
-            assert response_other.status_code == 200
-            assert response_other.json() == []
+            assert response_other.status_code == 404
         finally:
             app.dependency_overrides.pop(get_db_pool, None)
+            app.dependency_overrides.pop(get_active_graph, None)
             app.dependency_overrides.pop(_verify_auth_and_get_user, None)
