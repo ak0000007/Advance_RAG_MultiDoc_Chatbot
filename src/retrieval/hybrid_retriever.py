@@ -36,9 +36,17 @@ def reciprocal_rank_fusion(
     for list_idx, ranked_docs in enumerate(ranked_lists):
         w = float(weights[list_idx]) if weights and list_idx < len(weights) else 1.0
         for rank, doc in enumerate(ranked_docs):
-            # Use page_content hash as dedup key since
-            # docs from different sources won't share IDs.
-            doc_key = hashlib.md5(doc.page_content.encode()).hexdigest()
+            chunk_id = doc.metadata.get("chunk_id") or getattr(doc, "id", None)
+            if chunk_id:
+                doc_key = str(chunk_id)
+            else:
+                content_hash = hashlib.sha256(doc.page_content.encode("utf-8")).hexdigest()
+                doc_key = (
+                    f"{doc.metadata.get('tenant_id', '')}|"
+                    f"{doc.metadata.get('sf_account_id', '')}|"
+                    f"{doc.metadata.get('source', '')}|"
+                    f"{content_hash}"
+                )
 
             if doc_key not in doc_map:
                 doc_map[doc_key] = doc

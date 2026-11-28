@@ -114,16 +114,20 @@ def calibrate_threshold(
         if signal == "dense_cosine":
             def _live_dense_cosine(q: str, is_unans: bool) -> float:
                 vec = components["embed"](q)
+                if "vector_search_with_score" in components:
+                    scored = components["vector_search_with_score"](vec, k=1)
+                    if not scored:
+                        return 0.0
+                    _, score = scored[0]
+                    return float(score)
                 results = components["vector_search"](vec, q)
                 if not results:
                     return 0.0
                 top_doc = results[0]
-                # If score in metadata or point
+                if isinstance(top_doc, tuple) and len(top_doc) == 2:
+                    return float(top_doc[1])
                 score = getattr(top_doc, "metadata", {}).get("score")
-                if score is None:
-                    # fallback to vector cosine approximation
-                    return 0.75 if not is_unans else 0.30
-                return float(score)
+                return float(score) if score is not None else 0.0
             score_fn = _live_dense_cosine
         elif signal == "reranker":
             def _live_reranker_score(q: str, is_unans: bool) -> float:

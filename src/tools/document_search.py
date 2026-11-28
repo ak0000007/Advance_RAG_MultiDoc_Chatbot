@@ -122,6 +122,11 @@ def build_document_search_tool(
 
             return surviving
 
+        accumulated_relevant: list[tuple[Any, str]] = []
+        seen_relevant_keys: set[str] = set()
+        last_documents: list[Any] = []
+        last_unverified_exceptions: list[tuple[Any, str]] = []
+
         for attempt in range(1, max_attempts + 1):
             if sf_auth_active and access_resolver:
                 # 1. Over-fetch candidates with factor (k * overfetch_factor)
@@ -158,8 +163,19 @@ def build_document_search_tool(
                 else:
                     documents = []
 
-                # 4. If zero chunks survive, return neutral message without leaking
+                # 4. If zero chunks survive, retry with query rewrite if attempts remain
                 if not documents:
+                    if attempt < max_attempts and rewriter_chain is not None:
+                        current_query = await rewriter_chain.ainvoke(
+                            {
+                                "question": scrub_text(query, mode="redact").text,
+                                "reason": "No accessible documents found for the previous query.",
+                            },
+                            config=config,
+                        )
+                        continue
+                    if accumulated_relevant:
+                        break
                     return "No accessible documents found for this query."
             else:
                 documents = await retriever.ainvoke(
@@ -169,10 +185,23 @@ def build_document_search_tool(
                     }
                 )
                 if not documents:
+                    if attempt < max_attempts and rewriter_chain is not None:
+                        current_query = await rewriter_chain.ainvoke(
+                            {
+                                "question": scrub_text(query, mode="redact").text,
+                                "reason": "No relevant documents were found for the previous query.",
+                            },
+                            config=config,
+                        )
+                        continue
+                    if accumulated_relevant:
+                        break
                     return (
                         "No relevant documents were found "
                         "for this query."
                     )
+
+            last_documents = documents
 
             # Grade each chunk in parallel using asyncio.gather
             async def _grade_single_chunk(document, idx: int):
@@ -210,24 +239,31 @@ def build_document_search_tool(
                 )
                 return f"[UNVERIFIED RETRIEVAL - Grader Evaluation Failed: {first_exc}]\n\n{all_context}"
 
-            relevant_entries: list[tuple[Any, str]] = []
+            attempt_relevant: list[tuple[Any, str]] = []
+            unverified_exception_entries: list[tuple[Any, str]] = []
             irrelevant_entries: list[tuple[Any, Any]] = []
-            had_grader_exception = bool(failed_exceptions)
 
             for doc, grade, xml_entry, exc in graded_results:
                 if exc is not None:
                     logger.warning(
-                        f"Per-chunk grader threw exception on attempt {attempt}: {exc}. Retaining chunk as unverified.",
+                        f"Per-chunk grader threw exception on attempt {attempt}: {exc}. Marking chunk as unverified.",
                         exc_info=False,
                     )
-                    relevant_entries.append((doc, xml_entry))
+                    unverified_exception_entries.append((doc, xml_entry))
                     continue
 
                 is_rel = getattr(grade, "is_relevant", getattr(grade, "relevant", True))
                 if is_rel:
-                    relevant_entries.append((doc, xml_entry))
+                    attempt_relevant.append((doc, xml_entry))
+                    dedup_key = str(getattr(doc, "metadata", {}).get("chunk_id") or xml_entry)
+                    if dedup_key not in seen_relevant_keys:
+                        seen_relevant_keys.add(dedup_key)
+                        accumulated_relevant.append((doc, xml_entry))
                 else:
                     irrelevant_entries.append((doc, grade))
+
+            if unverified_exception_entries:
+                last_unverified_exceptions = unverified_exception_entries
 
             total_count = len(documents)
             irrelevant_count = len(irrelevant_entries)
@@ -235,21 +271,22 @@ def build_document_search_tool(
 
             logger.info(
                 f"Retrieval Attempt {attempt} | Query: {scrub_for_log(current_query)} | "
-                f"Total: {total_count} | Relevant: {len(relevant_entries)} | "
+                f"Total: {total_count} | Relevant: {len(attempt_relevant)} | "
+                f"Accumulated: {len(accumulated_relevant)} | "
                 f"Irrelevant: {irrelevant_count} (ratio: {irrelevance_ratio:.2f}) | "
                 f"Threshold: {irrelevance_threshold}"
             )
 
-            # Determine whether to trigger corrective retry
-            should_retry = (len(relevant_entries) == 0) or (irrelevance_ratio >= irrelevance_threshold and not had_grader_exception)
+            # Determine whether to trigger corrective retry (grader-exception chunks never suppress retries)
+            should_retry = (len(attempt_relevant) == 0) or (irrelevance_ratio >= irrelevance_threshold)
 
-            if not should_retry and relevant_entries:
+            if not should_retry and accumulated_relevant:
                 # Pass ONLY the filtered relevant chunks to generation
-                filtered_context = "\n\n".join([xml for _, xml in relevant_entries])
+                filtered_context = "\n\n".join([xml for _, xml in accumulated_relevant])
                 return filtered_context
 
             # If retry condition met and attempts remain, rewrite query and search again
-            if attempt < max_attempts:
+            if attempt < max_attempts and rewriter_chain is not None:
                 reasons = [
                     getattr(g, "reason", "")
                     for _, g in irrelevant_entries
@@ -260,16 +297,21 @@ def build_document_search_tool(
                     {
                         "question": scrub_text(query, mode="redact").text,
                         "reason": scrub_text(reason_summary, mode="redact").text,
-                    }
+                    },
+                    config=config,
                 )
 
         # Max attempts reached without satisfying relevance threshold
-        if relevant_entries:
-            # Return available relevant chunks
-            return "\n\n".join([xml for _, xml in relevant_entries])
+        if accumulated_relevant:
+            # Return accumulated verified relevant chunks across all attempts
+            return "\n\n".join([xml for _, xml in accumulated_relevant])
+
+        if last_unverified_exceptions:
+            unverified_context = "\n\n".join([xml for _, xml in last_unverified_exceptions])
+            return f"[UNVERIFIED RETRIEVAL - Partial Grader Evaluation Failed]\n\n{unverified_context}"
 
         # If zero chunks were verified as relevant across all attempts, return last attempt with warning note
-        all_last_xml = [format_document_citation(d, i)[0] for i, d in enumerate(documents, start=1)]
+        all_last_xml = [format_document_citation(d, i)[0] for i, d in enumerate(last_documents, start=1)]
         fallback_context = "\n\n".join(all_last_xml)
         return "Note: Relevance of these documents could not be fully confirmed.\n\n" + fallback_context
 

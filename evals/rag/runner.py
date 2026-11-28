@@ -207,8 +207,8 @@ def build_live_retrievers(device: str | None = None) -> dict[str, Any]:
 
     hybrid = HybridRetriever(
         retrievers=[
-            qdrant_store.as_dynamic_retriever(),
-            bm25_store.as_dynamic_retriever(),
+            qdrant_store.as_dynamic_retriever(base_search_kwargs={"k": 20}),
+            bm25_store.as_dynamic_retriever(base_search_kwargs={"k": 20}),
         ],
         final_k=20,
     )
@@ -241,6 +241,7 @@ def build_live_retrievers(device: str | None = None) -> dict[str, Any]:
         "_components": {
             "embed": lambda q: embeddings.embed_query(q),
             "vector_search": lambda vec, q="": qdrant_store.vector_store.similarity_search_by_vector(vec, k=20),
+            "vector_search_with_score": lambda vec, k=20: qdrant_store.vector_store.similarity_search_with_score_by_vector(vec, k=k),
             "bm25": lambda q: bm25_store.search(q, k=20),
             "fusion": lambda lists, q="": reciprocal_rank_fusion(lists, k=60),
             "rerank": lambda q, docs: reranker.rerank(q, docs[:10], top_k=5),
@@ -446,25 +447,23 @@ def run_evaluation(
             t_rerank = time.perf_counter() - t0
             q_comp_times["rerank"].append(t_rerank)
 
-            if r_iter == 0:
-                cached_docs["Dense Only"] = dense_docs
-                cached_docs["BM25 Only"] = bm25_docs
-                cached_docs["Hybrid (RRF)"] = fused_docs[:20]
-                cached_docs["Hybrid + Rerank"] = rerank_docs[:5]
-
-            # 2. Randomized pipeline end-to-end execution
+            # 2. Randomized pipeline end-to-end execution (quality + latency on identical callable)
             order = list(pipeline_names)
             rng.shuffle(order)
             for p_name in order:
                 t_start = time.perf_counter()
+                p_docs: list[Document] = []
                 try:
-                    retrievers[p_name](query)
+                    p_docs = retrievers[p_name](query) or []
                 except Exception as e:
                     logger.error("Pipeline '%s' failed on query: %s", p_name, e)
                 elapsed = time.perf_counter() - t_start
                 q_pipeline_times[p_name].append(elapsed)
+                if r_iter == 0:
+                    cached_docs[p_name] = p_docs
 
         # Median per query across repeats
+        disallowed_distractors = case.get("disallowed_distractors")
         for p_name in pipeline_names:
             med_elapsed = statistics.median(q_pipeline_times[p_name])
             pipeline_scores[p_name]["latency"].append(med_elapsed)
@@ -477,6 +476,7 @@ def run_evaluation(
                     relevant_sources=relevant_sources,
                     contains=contains,
                     k_values=k_cutoffs,
+                    disallowed_distractors=disallowed_distractors,
                 )
                 for metric_name, val in metrics.items():
                     if metric_name in pipeline_scores[p_name]:

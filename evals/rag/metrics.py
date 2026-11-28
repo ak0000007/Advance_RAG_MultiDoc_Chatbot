@@ -129,6 +129,7 @@ def hit_at_k(
     relevant_sources: Sequence[str],
     contains: Optional[Sequence[str]] = None,
     k: int = 5,
+    disallowed_distractors: Optional[Sequence[str]] = None,
 ) -> float:
     """
     Compute Hit@k: returns 1.0 if at least one relevant chunk is in top-k, else 0.0.
@@ -138,7 +139,7 @@ def hit_at_k(
 
     top_k = retrieved_docs[:k]
     for doc in top_k:
-        if is_chunk_relevant(doc, relevant_sources, contains):
+        if is_chunk_relevant(doc, relevant_sources, contains, disallowed_distractors=disallowed_distractors):
             return 1.0
     return 0.0
 
@@ -148,9 +149,11 @@ def recall_at_k(
     relevant_sources: Sequence[str],
     contains: Optional[Sequence[str]] = None,
     k: int = 5,
+    disallowed_distractors: Optional[Sequence[str]] = None,
 ) -> float:
     """
     Compute Recall@k: proportion of expected relevant sources captured in top-k.
+    Distractor sources (explicitly provided or from manifest) are excluded.
     """
     if not relevant_sources:
         return 0.0
@@ -164,7 +167,12 @@ def recall_at_k(
 
     for doc in top_k:
         for target in norm_targets:
-            if doc_matches_source(doc, target) and doc_matches_contains(doc, contains):
+            if is_chunk_relevant(
+                doc,
+                [target],
+                contains,
+                disallowed_distractors=disallowed_distractors,
+            ):
                 found_sources.add(target)
 
     return len(found_sources) / len(norm_targets)
@@ -175,6 +183,7 @@ def mrr(
     relevant_sources: Sequence[str],
     contains: Optional[Sequence[str]] = None,
     k: int = 10,
+    disallowed_distractors: Optional[Sequence[str]] = None,
 ) -> float:
     """
     Compute Reciprocal Rank: 1 / (rank of first relevant chunk).
@@ -185,7 +194,7 @@ def mrr(
 
     top_k = retrieved_docs[:k]
     for idx, doc in enumerate(top_k):
-        if is_chunk_relevant(doc, relevant_sources, contains):
+        if is_chunk_relevant(doc, relevant_sources, contains, disallowed_distractors=disallowed_distractors):
             return 1.0 / (idx + 1)
 
     return 0.0
@@ -196,6 +205,7 @@ def ndcg_at_k(
     relevant_sources: Sequence[str],
     contains: Optional[Sequence[str]] = None,
     k: int = 5,
+    disallowed_distractors: Optional[Sequence[str]] = None,
 ) -> float:
     """
     Compute Normalized Discounted Cumulative Gain at k (nDCG@k).
@@ -207,7 +217,7 @@ def ndcg_at_k(
     top_k = retrieved_docs[:k]
     dcg = 0.0
     for idx, doc in enumerate(top_k):
-        rel = 1.0 if is_chunk_relevant(doc, relevant_sources, contains) else 0.0
+        rel = 1.0 if is_chunk_relevant(doc, relevant_sources, contains, disallowed_distractors=disallowed_distractors) else 0.0
         if rel > 0:
             dcg += rel / math.log2(idx + 2)  # idx 0 -> log2(2) = 1.0
 
@@ -226,17 +236,42 @@ def evaluate_retrieval_case(
     relevant_sources: Sequence[str],
     contains: Optional[Sequence[str]] = None,
     k_values: Sequence[int] = (1, 3, 5, 10),
+    disallowed_distractors: Optional[Sequence[str]] = None,
 ) -> dict[str, float]:
     """
     Evaluate all retrieval metrics for a single query case.
     """
     results: dict[str, float] = {
-        "mrr": mrr(retrieved_docs, relevant_sources, contains, k=max(k_values)),
+        "mrr": mrr(
+            retrieved_docs,
+            relevant_sources,
+            contains,
+            k=max(k_values),
+            disallowed_distractors=disallowed_distractors,
+        ),
     }
     for k in k_values:
-        results[f"hit@{k}"] = hit_at_k(retrieved_docs, relevant_sources, contains, k=k)
-        results[f"recall@{k}"] = recall_at_k(retrieved_docs, relevant_sources, contains, k=k)
-        results[f"ndcg@{k}"] = ndcg_at_k(retrieved_docs, relevant_sources, contains, k=k)
+        results[f"hit@{k}"] = hit_at_k(
+            retrieved_docs,
+            relevant_sources,
+            contains,
+            k=k,
+            disallowed_distractors=disallowed_distractors,
+        )
+        results[f"recall@{k}"] = recall_at_k(
+            retrieved_docs,
+            relevant_sources,
+            contains,
+            k=k,
+            disallowed_distractors=disallowed_distractors,
+        )
+        results[f"ndcg@{k}"] = ndcg_at_k(
+            retrieved_docs,
+            relevant_sources,
+            contains,
+            k=k,
+            disallowed_distractors=disallowed_distractors,
+        )
 
     return results
 

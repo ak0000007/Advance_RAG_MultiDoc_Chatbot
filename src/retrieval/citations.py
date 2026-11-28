@@ -206,7 +206,10 @@ def extract_citations_from_messages(
 
         if "<document" in text:
             # If the tool explicitly noted that relevance could not be confirmed, do not treat fallback context as verified citations
-            if "Note: Relevance of these documents could not be fully confirmed." in text:
+            if (
+                "Note: Relevance of these documents could not be fully confirmed." in text
+                or "[UNVERIFIED RETRIEVAL" in text
+            ):
                 continue
             for citation in extract_citations_from_text(text):
                 cid = citation.get("chunk_id")
@@ -288,8 +291,8 @@ def verify_and_filter_inline_citations(
         nonlocal total_found
         raw_match = match.group(0)
 
-        # Skip already flagged citations or non-document tags
-        if "UNVERIFIED" in raw_match:
+        # Skip already flagged citations or PII redaction placeholders
+        if "UNVERIFIED" in raw_match or raw_match.startswith("[REDACTED_"):
             return raw_match
 
         source_raw = (match.group(1) or "").strip()
@@ -302,20 +305,25 @@ def verify_and_filter_inline_citations(
 
         total_found += 1
 
-        # Search for a match in retrieved chunks
+        # Search for an exact normalized match in retrieved chunks
+        source_stem_norm = _normalize_name(Path(source_raw).stem) if "." in source_raw else source_norm
         matched_rc = None
         for item in retrieved_lookup:
+            rc_src_raw = str(item["record"].get("source", "") or "")
+            rc_file_norm = _normalize_name(Path(rc_src_raw).name) if rc_src_raw else item["src_norm"]
+            rc_stem_norm = _normalize_name(Path(rc_src_raw).stem) if rc_src_raw else item["src_norm"]
             is_name_match = (
-                source_norm in item["src_norm"]
-                or item["src_norm"] in source_norm
-                or (item["title_norm"] and (source_norm in item["title_norm"] or item["title_norm"] in source_norm))
-                or source_norm == item["id_norm"]
+                source_norm == item["src_norm"]
+                or source_norm == rc_file_norm
+                or (source_stem_norm and source_stem_norm == rc_stem_norm)
+                or (item["title_norm"] and source_norm == item["title_norm"])
+                or (item["id_norm"] and source_norm == item["id_norm"])
             )
             if not is_name_match:
                 continue
 
-            if cited_page is not None and item["page"] is not None:
-                if cited_page != item["page"]:
+            if cited_page is not None:
+                if item["page"] is None or cited_page != item["page"]:
                     continue
 
             matched_rc = item["record"]

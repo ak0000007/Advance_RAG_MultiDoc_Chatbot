@@ -102,15 +102,16 @@ async def test_never_relevant():
 
 @pytest.mark.asyncio
 async def test_empty_retrieval():
-    retriever = FakeRetriever([[]])
+    retriever = FakeRetriever([[], []])
     grader = FakeGrader([])
-    rewriter = FakeRewriter([])
+    rewriter = FakeRewriter(["rewritten query"])
     
     tool = build_document_search_tool(retriever, grader, rewriter, max_attempts=2)
     result = await tool.ainvoke({"query": "my query"}, config={"configurable": {"tenant_id": "default"}})
     
     assert "No relevant documents were found" in result
-    assert retriever.call_count == 1
+    assert retriever.call_count == 2
+    assert rewriter.call_count == 1
     assert grader.call_count == 0
 
 

@@ -90,7 +90,11 @@ def single_record_guard(record_id: str, expected_prefix: Optional[str] = _SF_OPP
     return None  # guard passed
 
 
-def bulk_intent_guard(new_status: str, raw_user_message: Optional[str] = None) -> Optional[str]:
+def bulk_intent_guard(
+    new_status: str,
+    raw_user_message: Optional[str] = None,
+    object_label: str = "record",
+) -> Optional[str]:
     """
     Detect LLM bulk-phrasing in the arguments and optionally in the original
     user message (if surfaced by the agent).
@@ -98,14 +102,23 @@ def bulk_intent_guard(new_status: str, raw_user_message: Optional[str] = None) -
     This is a secondary belt — single_record_guard is the primary.
     Returns None if safe, an error string if bulk intent is detected.
     """
-    combined = (new_status + " " + (raw_user_message or "")).lower()
+    combined = ((new_status or "") + " " + (raw_user_message or "")).lower()
+    label = (object_label or "record").strip()
+    plural_map = {
+        "opportunity": "opportunities",
+        "booking": "bookings",
+        "travel package": "travel packages",
+        "payment": "payments",
+        "record": "records",
+    }
+    plural = plural_map.get(label, f"{label}s")
 
     for token in _BULK_TOKENS:
         if re.search(r'\b' + re.escape(token) + r'\b', combined):
             return (
                 f"Hard cap: bulk operations are not allowed (detected '{token}'). "
-                "I can update opportunities one at a time. "
-                "Please tell me which specific opportunity you'd like to update first."
+                f"I can update {plural} one at a time. "
+                f"Please tell me which specific {label} you'd like to update first."
             )
 
     return None  # guard passed

@@ -32,6 +32,8 @@ class SlidingWindowRateLimiter:
     """
 
     def __init__(self, requests_per_minute: int = 60, enabled: bool = False) -> None:
+        if requests_per_minute < 1:
+            raise ValueError("requests_per_minute must be >= 1")
         self._rpm = requests_per_minute
         self._enabled = enabled
         self._window = 60.0  # seconds
@@ -39,6 +41,17 @@ class SlidingWindowRateLimiter:
         self._windows: dict[str, deque[float]] = defaultdict(deque)
         # Per-key lock to prevent concurrent mutation
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    def _prune_stale_keys(self, now: float) -> None:
+        """Remove keys whose sliding window has completely expired."""
+        window_start = now - self._window
+        stale = [k for k, q in self._windows.items() if not q or q[-1] <= window_start]
+        for k in stale:
+            lock = self._locks.get(k)
+            if lock is not None and lock.locked():
+                continue
+            self._windows.pop(k, None)
+            self._locks.pop(k, None)
 
     async def acquire(self, key: str) -> None:
         """
@@ -50,6 +63,9 @@ class SlidingWindowRateLimiter:
         if not self._enabled:
             return
 
+        now_mono = time.monotonic()
+        self._prune_stale_keys(now_mono)
+
         async with self._locks[key]:
             now = time.monotonic()
             window_start = now - self._window
@@ -60,8 +76,9 @@ class SlidingWindowRateLimiter:
                 q.popleft()
 
             if len(q) >= self._rpm:
-                # Oldest entry tells us when a slot opens
-                retry_after = int(q[0] - window_start) + 1
+                # Oldest entry tells us when a slot opens; X-RateLimit-Reset uses Unix epoch time
+                retry_after = max(1, int(q[0] - window_start) + 1)
+                reset_epoch = int(time.time() + retry_after)
                 raise HTTPException(
                     status_code=429,
                     detail="Rate limit exceeded. Please slow down.",
@@ -69,7 +86,7 @@ class SlidingWindowRateLimiter:
                         "Retry-After": str(retry_after),
                         "X-RateLimit-Limit": str(self._rpm),
                         "X-RateLimit-Remaining": "0",
-                        "X-RateLimit-Reset": str(int(now + retry_after)),
+                        "X-RateLimit-Reset": str(reset_epoch),
                     },
                 )
 

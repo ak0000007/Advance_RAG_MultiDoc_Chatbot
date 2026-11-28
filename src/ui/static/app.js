@@ -7,8 +7,23 @@
    ───────────────────────────────────────────────────────────────────────────── */
 
 const API = '';           // same origin — FastAPI serves this file
+const THREAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 let threadId    = null;   // current session thread
 let interrupted = false;  // waiting for approval?
+let devModeEnabled = false;
+
+function getAuthHeaders(extra = {}) {
+  const headers = { ...extra };
+  const token = (localStorage.getItem('authToken') || '').trim();
+  const apiKey = (localStorage.getItem('apiKey') || '').trim();
+  if (token) {
+    headers['Authorization'] = token.startsWith('Bearer ') ? token : `Bearer ${token}`;
+  }
+  if (apiKey) {
+    headers['X-API-Key'] = apiKey;
+  }
+  return headers;
+}
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const chatWrap        = document.getElementById('chat-wrap');
@@ -16,6 +31,8 @@ const emptyState      = document.getElementById('empty-state');
 const questionEl      = document.getElementById('question');
 const sendBtn         = document.getElementById('btn-send');
 const sfUsernameEl    = document.getElementById('sf-username');
+const sfOverrideWrap  = document.getElementById('sf-override-container');
+const btnAuth         = document.getElementById('btn-auth');
 const threadPill      = document.getElementById('thread-pill');
 const healthDot       = document.getElementById('health-dot');
 const approvalPanel   = document.getElementById('approval-panel');
@@ -47,14 +64,47 @@ if (window.marked) {
   });
 }
 
-// ── Health check ──────────────────────────────────────────────────────────────
+// ── Health check & DEV_MODE gating ────────────────────────────────────────────
+function applyDevModeUI(enabled) {
+  devModeEnabled = Boolean(enabled);
+  if (sfOverrideWrap) {
+    sfOverrideWrap.style.display = devModeEnabled ? '' : 'none';
+  }
+  if (sfUsernameEl) {
+    sfUsernameEl.disabled = !devModeEnabled;
+    if (!devModeEnabled) sfUsernameEl.value = '';
+  }
+}
+
 async function checkHealth() {
   try {
-    const r = await fetch(`${API}/health`);
+    const r = await fetch(`${API}/health`, { headers: getAuthHeaders() });
     healthDot.className = r.ok ? 'status-indicator ok' : 'status-indicator error';
+    if (r.ok) {
+      const data = await r.json().catch(() => ({}));
+      applyDevModeUI(Boolean(data && data.dev_mode));
+    }
   } catch {
     healthDot.className = 'status-indicator error';
+    applyDevModeUI(false);
   }
+}
+if (btnAuth) {
+  btnAuth.addEventListener('click', () => {
+    const curTok = localStorage.getItem('authToken') || '';
+    const curKey = localStorage.getItem('apiKey') || '';
+    const nextTok = window.prompt('Bearer Token (leave blank to clear):', curTok);
+    if (nextTok !== null) {
+      if (nextTok.trim()) localStorage.setItem('authToken', nextTok.trim());
+      else localStorage.removeItem('authToken');
+    }
+    const nextKey = window.prompt('API Key / X-API-Key (leave blank to clear):', curKey);
+    if (nextKey !== null) {
+      if (nextKey.trim()) localStorage.setItem('apiKey', nextKey.trim());
+      else localStorage.removeItem('apiKey');
+    }
+    loadHistory();
+  });
 }
 checkHealth();
 setInterval(checkHealth, 30_000);
@@ -130,8 +180,13 @@ function formatRelativeTime(isoString) {
 async function loadHistory() {
   if (!threadList) return;
   try {
-    const r = await fetch(`${API}/threads`);
-    if (!r.ok) return;
+    const r = await fetch(`${API}/threads`, { headers: getAuthHeaders() });
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) {
+        threadList.innerHTML = '<div class="thread-empty-notice">Authentication required (click Auth)</div>';
+      }
+      return;
+    }
     const threads = await r.json();
     if (!Array.isArray(threads) || threads.length === 0) {
       threadList.innerHTML = '<div class="thread-empty-notice">No past conversations</div>';
@@ -176,16 +231,22 @@ async function loadHistory() {
 }
 
 async function loadThread(id) {
-  if (!id) return;
+  if (!id || !THREAD_ID_RE.test(id)) {
+    newChat();
+    return;
+  }
   setLoading(true);
   addTypingIndicator();
   try {
-    const r = await fetch(`${API}/threads/${id}`);
+    const r = await fetch(`${API}/threads/${encodeURIComponent(id)}`, { headers: getAuthHeaders() });
     removeTypingIndicator();
     if (!r.ok) {
       if (r.status === 404) {
-        console.warn(`Thread ${id} not found or unauthorized.`);
+        console.warn(`Thread ${id} not found.`);
         newChat();
+      } else {
+        const err = await r.json().catch(() => ({ detail: r.statusText }));
+        addMessage('assistant', `⚠️ **Unable to load thread (${r.status})**: ${err.detail ?? r.statusText}`);
       }
       return;
     }
@@ -232,7 +293,11 @@ async function loadThread(id) {
 // Sidebar toggle & refresh listeners
 if (btnToggleSidebar && historySidebar) {
   btnToggleSidebar.addEventListener('click', () => {
-    historySidebar.classList.toggle('collapsed');
+    if (window.innerWidth <= 768) {
+      historySidebar.classList.toggle('open');
+    } else {
+      historySidebar.classList.toggle('collapsed');
+    }
   });
 }
 if (btnRefreshHistory) {
@@ -482,47 +547,63 @@ function hideApproval() {
 }
 
 // ── SSE Stream Helper ─────────────────────────────────────────────────────────
-async function consumeSSEStream(response, onStatus, onToken, onInterrupt, onDone, onError) {
+async function consumeSSEStream(response, onStatus, onToken, onInterrupt, onDone, onError, onUsage = null) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
 
+  const _processBlock = (block) => {
+    if (!block.trim()) return;
+    let eventType = '';
+    const dataLines = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    const dataStr = dataLines.join('\n').trim();
+    if (!dataStr) return;
+    try {
+      const payload = JSON.parse(dataStr);
+      const ev = eventType || payload.event;
+      if (ev === 'token') {
+        onToken(payload.chunk || '');
+      } else if (ev === 'status') {
+        onStatus(payload.message || '');
+      } else if (ev === 'usage') {
+        if (onUsage) onUsage(payload);
+      } else if (ev === 'interrupt') {
+        onInterrupt(payload);
+      } else if (ev === 'done') {
+        onDone(payload);
+      } else if (ev === 'error') {
+        onError(payload.detail || 'Streaming execution failed');
+      }
+    } catch (err) {
+      console.warn('SSE block parse error:', err, dataStr);
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, '\n');
+      if (buffer.trim()) {
+        for (const block of buffer.split('\n\n')) {
+          _processBlock(block);
+        }
+      }
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
+    buffer = buffer.replace(/\r\n/g, '\n');
     const blocks = buffer.split('\n\n');
     buffer = blocks.pop(); // keep trailing partial block
 
     for (const block of blocks) {
-      if (!block.trim()) continue;
-      let eventType = 'message';
-      let dataStr = '';
-      for (const line of block.split('\n')) {
-        if (line.startsWith('event: ')) {
-          eventType = line.slice(7).trim();
-        } else if (line.startsWith('data: ')) {
-          dataStr = line.slice(6).trim();
-        }
-      }
-      if (!dataStr) continue;
-      try {
-        const payload = JSON.parse(dataStr);
-        const ev = eventType || payload.event;
-        if (ev === 'token') {
-          onToken(payload.chunk || '');
-        } else if (ev === 'status') {
-          onStatus(payload.message || '');
-        } else if (ev === 'interrupt') {
-          onInterrupt(payload);
-        } else if (ev === 'done') {
-          onDone(payload);
-        } else if (ev === 'error') {
-          onError(payload.detail || 'Streaming execution failed');
-        }
-      } catch (err) {
-        console.warn('SSE block parse error:', err, dataStr);
-      }
+      _processBlock(block);
     }
   }
 }
@@ -537,12 +618,14 @@ async function sendChat(question) {
     const payload = {
       question,
       thread_id:   threadId   || undefined,
-      sf_username: sfUsernameEl.value.trim() || undefined,
+      sf_username: (devModeEnabled && sfUsernameEl && !sfUsernameEl.disabled && sfUsernameEl.value.trim())
+        ? sfUsernameEl.value.trim()
+        : undefined,
     };
 
     const r = await fetch(`${API}/chat/stream`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
 
@@ -620,14 +703,14 @@ async function sendResume(decision) {
   try {
     const r = await fetch(`${API}/chat/resume/stream`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ thread_id: threadId, decision }),
     });
 
-    hideApproval();
-
     if (!r.ok) {
       removeTypingIndicator();
+      interrupted = true;
+      approvalPanel.classList.add('visible');
       const err = await r.json().catch(() => ({ detail: r.statusText }));
       addMessage('assistant', `⚠️ **Resume Error ${r.status}**: ${err.detail ?? r.statusText}`);
       return;
@@ -658,10 +741,12 @@ async function sendResume(decision) {
       // onInterrupt
       (data) => {
         removeTypingIndicator();
+        addMessage('assistant', `⏸ **Approval Required**: Additional confirmation is needed before proceeding.`);
         showApproval(data.approval_request ?? {});
       },
       // onDone
       (data) => {
+        hideApproval();
         removeTypingIndicator();
         if (!bubble && data.answer) {
           bubble = addMessage('assistant', `**[${decision}]** — ${data.answer}`);
@@ -680,11 +765,15 @@ async function sendResume(decision) {
       // onError
       (detail) => {
         removeTypingIndicator();
+        interrupted = true;
+        approvalPanel.classList.add('visible');
         addMessage('assistant', `⚠️ **Resume Error**: ${detail}`);
       }
     );
   } catch (e) {
     removeTypingIndicator();
+    interrupted = true;
+    approvalPanel.classList.add('visible');
     addMessage('assistant', `⚠️ **Network Error**: ${e.message}`);
   } finally {
     setApprovalLoading(false);
@@ -737,8 +826,18 @@ btnReject.addEventListener ('click', () => sendResume('Reject'));
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 loadHistory();
-const hashThread = window.location.hash ? window.location.hash.replace('#', '').trim() : null;
-const storedThread = localStorage.getItem('activeThread');
+const rawHashThread = window.location.hash ? window.location.hash.replace('#', '').trim() : null;
+const hashThread = rawHashThread && THREAD_ID_RE.test(rawHashThread) ? rawHashThread : null;
+if (rawHashThread && !hashThread) {
+  try {
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  } catch (e) {}
+}
+const rawStoredThread = localStorage.getItem('activeThread');
+const storedThread = rawStoredThread && THREAD_ID_RE.test(rawStoredThread) ? rawStoredThread : null;
+if (rawStoredThread && !storedThread) {
+  localStorage.removeItem('activeThread');
+}
 const startThread = hashThread || storedThread;
 if (startThread) {
   loadThread(startThread);

@@ -92,6 +92,16 @@ def setup_telemetry() -> None:
         service_name = settings.otel_service_name or os.getenv("OTEL_SERVICE_NAME")
         if service_name:
             os.environ.setdefault("OTEL_SERVICE_NAME", service_name)
+        try:
+            from openinference.instrumentation.langchain import LangChainInstrumentor  # type: ignore
+
+            LangChainInstrumentor().instrument()
+        except ImportError:
+            logger.debug(
+                "OpenTelemetry is enabled, but 'openinference-instrumentation-langchain' is not installed."
+            )
+        except Exception as e:
+            logger.warning("Failed to initialize OpenTelemetry instrumentation: %s", e)
 
 
 def setup_langsmith() -> None:
@@ -267,18 +277,5 @@ def get_tracer_callbacks(
             )
         except Exception as e:
             logger.warning("Failed to initialize Langfuse callback handler: %s", e)
-
-    # OpenTelemetry Integration
-    if settings.otel_enabled or os.getenv("OTEL_ENABLED", "").lower() in ("true", "1", "yes"):
-        try:
-            from openinference.instrumentation.langchain import LangChainInstrumentor  # type: ignore
-
-            LangChainInstrumentor().instrument()
-        except ImportError:
-            logger.debug(
-                "OpenTelemetry is enabled, but 'openinference-instrumentation-langchain' is not installed."
-            )
-        except Exception as e:
-            logger.warning("Failed to initialize OpenTelemetry instrumentation: %s", e)
 
     return callbacks

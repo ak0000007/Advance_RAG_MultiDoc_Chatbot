@@ -12,7 +12,7 @@ from src.config import settings
 
 DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
 
-DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 
 
 # =========================================================
@@ -59,6 +59,7 @@ def list_providers() -> list[str]:
         "google",
         "deepseek",
         "openai",
+        "openrouter",
         "local",
     ]
 
@@ -288,6 +289,20 @@ def _create_single_llm(
         return _create_openai(
             model=model or "gpt-4o-mini", ## use gpt-4.1-nano  for simple tasks and gpt-4.1-mini for more Agentic task tasks
             api_key=api_key,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        )
+
+    if provider == "openrouter":
+        from langchain_openai import ChatOpenAI
+        or_key = _resolve_key(api_key or getattr(settings, "openrouter_api_key", None) or os.getenv("OPENROUTER_API_KEY"))
+        if not or_key:
+            raise ValueError("OPENROUTER_API_KEY is not configured.")
+        return ChatOpenAI(
+            model=model or "openai/gpt-4o-mini",
+            api_key=or_key,
+            base_url="https://openrouter.ai/api/v1",
             temperature=temperature,
             max_tokens=max_tokens,
             **kwargs,

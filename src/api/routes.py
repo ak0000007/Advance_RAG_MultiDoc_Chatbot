@@ -5,6 +5,7 @@ SRP: only HTTP → graph → HTTP translation.
 OCP: add new routers in new files, include them in app.py.
 """
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -463,6 +464,16 @@ def _resolve_identity(auth_user: Optional[str | AuthUser]) -> tuple[Optional[str
         sf_username = re.sub(r"[\x00-\x1f\x7f]", "", str(raw_username)).strip()[:100]
     return sf_username, tenant_id
 
+def _resolve_model_context(tenant_id: str | None, api_key_id: str | None) -> tuple[str | None, str | None]:
+    """Best-effort resolution of (provider, model) for a tenant credential."""
+    try:
+        from src.llm.credentials import resolve_credential
+        cred = resolve_credential(tenant_id or "default", api_key_id)
+        return cred.provider, cred.model
+    except Exception:
+        return None, None
+
+
 def _build_config(
     thread_id: str,
     sf_username: str | None = None,
@@ -473,6 +484,8 @@ def _build_config(
     sf_role: str | None = None,
     sf_org_id: str | None = None,
     sf_auth_active: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
 ) -> dict:
     tid = trace_id or generate_trace_id()
     metadata = {
@@ -501,9 +514,11 @@ def _build_config(
         metadata=metadata,
         trace_id=tid,
     )
+    resolved_provider = provider or getattr(settings, "llm_provider", "") or ""
+    resolved_model = model or getattr(settings, "llm_model", None) or "gemini-3.6-flash"
     usage_handler = TokenUsageCallbackHandler(
-        default_provider=getattr(settings, "llm_provider", ""),
-        default_model=getattr(settings, "llm_model", ""),
+        default_provider=resolved_provider,
+        default_model=resolved_model,
     )
     callbacks.append(usage_handler)
 
@@ -511,6 +526,8 @@ def _build_config(
         "thread_id": thread_id,
         "trace_id": tid,
         "usage_handler": usage_handler,
+        "resolved_provider": resolved_provider,
+        "resolved_model": resolved_model,
     }
     if sf_username:
         configurable["sf_username"] = sf_username
@@ -741,6 +758,8 @@ def _prepare_chat_context(
         logger.debug("Non-DEV_MODE: request.sf_username ignored.")
 
     owner_tenant_id, owner_user_id = _resolve_caller_identity(auth_user)
+    api_key_id = getattr(auth_user, "api_key_id", None) if auth_user else None
+    resolved_provider, resolved_model = _resolve_model_context(owner_tenant_id, api_key_id)
 
     thread_id = request.thread_id or str(uuid.uuid4())
     tid = trace_id or getattr(request, "trace_id", None) or generate_trace_id()
@@ -753,6 +772,8 @@ def _prepare_chat_context(
         sf_role=sf_role,
         sf_org_id=sf_org_id,
         sf_auth_active=sf_auth_active,
+        provider=resolved_provider,
+        model=resolved_model,
     )
     inputs = {
         "question": safe_question,
@@ -1055,14 +1076,44 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
     accumulated_answer: list[str] = []
     streamed_tokens: int = 0
     trace_id = config.get("configurable", {}).get("trace_id") or generate_trace_id()
+    usage_persisted = False
 
     usage_handler = config.get("configurable", {}).get("usage_handler")
     if not usage_handler:
         usage_handler = TokenUsageCallbackHandler(
-            default_provider=getattr(settings, "llm_provider", ""),
-            default_model=getattr(settings, "llm_model", ""),
+            default_provider=config.get("configurable", {}).get("resolved_provider") or getattr(settings, "llm_provider", "") or "",
+            default_model=config.get("configurable", {}).get("resolved_model") or getattr(settings, "llm_model", None) or "gemini-3.6-flash",
         )
         config.setdefault("callbacks", []).append(usage_handler)
+
+    def _compute_turn_usage():
+        tu = usage_handler.get_turn_usage() if usage_handler else TurnUsage()
+        if not tu.by_stage and captured_events:
+            fallback_usage = collect_from_events(
+                captured_events,
+                default_model=config.get("configurable", {}).get("resolved_model") or getattr(settings, "llm_model", None) or "gemini-3.6-flash",
+                default_provider=config.get("configurable", {}).get("resolved_provider") or getattr(settings, "llm_provider", "") or "",
+            )
+            if fallback_usage.by_stage:
+                tu = fallback_usage
+        return tu
+
+    async def _persist_usage_and_thread(is_interrupted: bool):
+        nonlocal usage_persisted, pool
+        if usage_persisted:
+            return
+        usage_persisted = True
+        tu = _compute_turn_usage()
+        tenant_id = config.get("configurable", {}).get("tenant_id") or "default"
+        user_id = (
+            config.get("configurable", {}).get("sf_username")
+            or config.get("configurable", {}).get("sf_user_id")
+        )
+        if pool is None:
+            pool = get_db_pool()
+        await record_turn_usage(pool, thread_id, tenant_id, user_id, tu, trace_id=trace_id)
+        question = inputs.get("question") if isinstance(inputs, dict) else None
+        await upsert_thread_record(pool, thread_id, tenant_id, user_id, question, tu, interrupted=is_interrupted)
         config.setdefault("configurable", {})["usage_handler"] = usage_handler
 
     captured_events: list[dict[str, Any]] = []
@@ -1144,16 +1195,7 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
                 yield f"event: status\ndata: {payload}\n\n"
 
         # After astream_events completes, calculate multi-stage usage and persist
-        turn_usage = usage_handler.get_turn_usage()
-        if not turn_usage.by_stage and captured_events:
-            fallback_usage = collect_from_events(
-                captured_events,
-                default_model=getattr(settings, "llm_model", "gemini-3.6-flash"),
-                default_provider=getattr(settings, "llm_provider", ""),
-            )
-            if fallback_usage.by_stage:
-                turn_usage = fallback_usage
-
+        turn_usage = _compute_turn_usage()
         usage_dict = turn_usage.to_dict()
 
         # Inspect checkpointer state
@@ -1161,16 +1203,7 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
         interrupt_values = _extract_interrupt_values(snapshot)
         is_interrupted = bool(interrupt_values)
 
-        tenant_id = config.get("configurable", {}).get("tenant_id") or "default"
-        user_id = (
-            config.get("configurable", {}).get("sf_username")
-            or config.get("configurable", {}).get("sf_user_id")
-        )
-        if pool is None:
-            pool = get_db_pool()
-        await record_turn_usage(pool, thread_id, tenant_id, user_id, turn_usage, trace_id=trace_id)
-        question = inputs.get("question") if isinstance(inputs, dict) else None
-        await upsert_thread_record(pool, thread_id, tenant_id, user_id, question, turn_usage, interrupted=is_interrupted)
+        await asyncio.shield(_persist_usage_and_thread(is_interrupted))
 
         # Emit dedicated usage event prior to terminal event
         payload = json.dumps({"event": "usage", **usage_dict})
@@ -1221,7 +1254,7 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
             payload = json.dumps({"event": "error", "detail": str(exc)})
             yield f"event: error\ndata: {payload}\n\n"
     finally:
-        # Guarantee interrupted status synchronization even on client disconnect (GeneratorExit) or stream error
+        # Guarantee usage persistence and interrupted status synchronization even on client disconnect (GeneratorExit) or stream error
         try:
             latest_snapshot = await graph.aget_state(config)
             has_intr = bool([
@@ -1229,7 +1262,17 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
                 for task in (getattr(latest_snapshot, "tasks", None) or [])
                 for intr in (getattr(task, "interrupts", None) or [])
             ])
-            await _sync_thread_interrupted(pool, thread_id, has_intr)
+        except Exception:
+            has_intr = False
+
+        try:
+            if not usage_persisted:
+                await asyncio.shield(_persist_usage_and_thread(has_intr))
+        except Exception as usage_exc:
+            logger.warning("Stream cleanup failed to persist usage for %s: %s", thread_id, usage_exc)
+
+        try:
+            await asyncio.shield(_sync_thread_interrupted(pool, thread_id, has_intr))
         except Exception as cleanup_exc:
             logger.warning("Stream cleanup failed to sync interrupted for %s: %s", thread_id, cleanup_exc)
 
@@ -1238,7 +1281,7 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
 
 @router.get("/health", response_model=HealthResponse)
 def health():
-    return HealthResponse()
+    return HealthResponse(dev_mode=bool(getattr(settings, "dev_mode", False)))
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -1372,6 +1415,8 @@ async def resume_chat(
             detail=reason or "Tenant token quota exceeded. Please contact your administrator.",
         )
 
+    api_key_id = getattr(auth_user, "api_key_id", None) if auth_user else None
+    resolved_provider, resolved_model = _resolve_model_context(caller_tenant_id, api_key_id)
     config = _build_config(
         request.thread_id,
         caller_sf_username,
@@ -1382,6 +1427,8 @@ async def resume_chat(
         sf_role=caller_sf_role,
         sf_org_id=caller_sf_org_id,
         sf_auth_active=sf_auth_active,
+        provider=resolved_provider,
+        model=resolved_model,
     )
 
     try:
@@ -1449,6 +1496,8 @@ async def resume_chat_stream(
             detail=reason or "Tenant token quota exceeded. Please contact your administrator.",
         )
 
+    api_key_id = getattr(auth_user, "api_key_id", None) if auth_user else None
+    resolved_provider, resolved_model = _resolve_model_context(caller_tenant_id, api_key_id)
     config = _build_config(
         request.thread_id,
         caller_sf_username,
@@ -1459,6 +1508,8 @@ async def resume_chat_stream(
         sf_role=caller_sf_role,
         sf_org_id=caller_sf_org_id,
         sf_auth_active=sf_auth_active,
+        provider=resolved_provider,
+        model=resolved_model,
     )
 
     inputs = Command(resume=request.decision)

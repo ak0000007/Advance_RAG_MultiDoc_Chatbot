@@ -6,7 +6,7 @@ langgraph-checkpoint-postgres>=2.0.0
 pydantic-settings>=2.0.0
 python-dotenv>=1.0.0
 httpx>=0.27.0
-pyjwt>=2.8.0
+pyjwt[crypto]>=2.8.0
 
 # Document Ingestion & Parsers
 pypdf>=4.0.0

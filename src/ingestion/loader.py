@@ -60,7 +60,13 @@ class MultiDocumentLoader:
                 f"Unsupported file type: {extension}"
             )
 
+        try:
+            relative_source = resolved_path.relative_to(self.data_directory.resolve()).as_posix()
+        except ValueError:
+            relative_source = resolved_path.name
+
         for document in documents:
+            document.metadata["source"] = relative_source
             document.metadata["file_name"] = (
                 resolved_path.name
             )
@@ -74,7 +80,7 @@ class MultiDocumentLoader:
 
         all_documents = []
 
-        for file_path in self.data_directory.rglob("*"):
+        for file_path in sorted(self.data_directory.rglob("*")):
 
             if not file_path.is_file():
                 continue

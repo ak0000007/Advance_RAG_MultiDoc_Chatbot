@@ -210,7 +210,7 @@ python ingest.py --data-dir data/txt --recreate
 
 For tenant-isolated ingestion or Salesforce permission tagging:
 ```bash
-python ingest.py --data-dir data/txt --tenant-id acme_corp --sf-manifest data/manifest.json --recreate
+python ingest.py --data-dir data/txt --tenant-id acme_corp --recreate
 ```
 
 ### 5. Start Application Server

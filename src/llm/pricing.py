@@ -27,32 +27,41 @@ PRICING: dict[str, tuple[float, float]] = {
 DEFAULT_PRICING: tuple[float, float] = (0.00, 0.00)
 
 
-def _normalize_model_name(model: str) -> str:
+import re
+
+
+def _normalize_model_name(model: str | None) -> str:
     """Normalize model string to match pricing keys."""
+    if not model or not isinstance(model, str):
+        return ""
     raw = model.strip().lower()
-    # Strip common provider prefixes like 'models/', 'openai/', 'google/'
-    for prefix in ("models/", "google/", "openai/", "anthropic/", "deepseek/"):
+    # Strip common provider prefixes like 'models/', 'openai/', 'google/', 'openrouter/'
+    for prefix in ("models/", "google/", "openai/", "anthropic/", "deepseek/", "openrouter/"):
         if raw.startswith(prefix):
             raw = raw[len(prefix):]
 
-    # Strip version dates or -latest suffixes if present
+    # Strip version dates (-YYYY-MM-DD or -YYYYMMDD) or -latest suffixes if present
     # e.g. gpt-4o-mini-2024-07-18 -> gpt-4o-mini
+    raw = re.sub(r"-(?:\d{4}-\d{2}-\d{2}|\d{8}|latest)$", "", raw)
     return raw
 
 
-def get_model_pricing(model: str) -> tuple[float, float, bool]:
+def get_model_pricing(model: str | None) -> tuple[float, float, bool]:
     """
     Look up pricing for a model name.
     Returns (input_rate_per_1m, output_rate_per_1m, is_known).
     """
     norm = _normalize_model_name(model)
+    if not norm:
+        return DEFAULT_PRICING[0], DEFAULT_PRICING[1], False
     if norm in PRICING:
         rate = PRICING[norm]
         return rate[0], rate[1], True
 
-    # Check prefix matches (e.g. 'gemini-1.5-flash-8b' matches 'gemini-1.5-flash')
-    for key, rate in PRICING.items():
+    # Check longest prefix matches first (e.g. 'gpt-4o-mini' before 'gpt-4o')
+    for key in sorted(PRICING.keys(), key=len, reverse=True):
         if norm.startswith(key):
+            rate = PRICING[key]
             return rate[0], rate[1], True
 
     return DEFAULT_PRICING[0], DEFAULT_PRICING[1], False

@@ -132,14 +132,19 @@ class Qwen3ChatModel(BaseChatModel):
         }
 
         with torch.no_grad():
+            do_sample = self.temperature > 0
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": self.max_new_tokens,
+                "do_sample": do_sample,
+            }
+            if do_sample:
+                gen_kwargs["temperature"] = self.temperature
+                gen_kwargs["top_p"] = self.top_p
+                gen_kwargs["top_k"] = self.top_k
 
             outputs = self._model.generate(
                 **inputs,
-                max_new_tokens=self.max_new_tokens,
-                temperature=self.temperature,
-                top_p=self.top_p,
-                top_k=self.top_k,
-                do_sample=True,
+                **gen_kwargs,
             )
 
         input_length = inputs["input_ids"].shape[1]

@@ -2,7 +2,12 @@
 Pytest configuration and custom hooks for Advance_RAG_Chatbot.
 """
 
+import os
 import pytest
+
+# Prevent LangSmith network upload attempts & noisy warnings during pytest
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["LANGSMITH_TRACING"] = "false"
 
 
 def pytest_configure(config):

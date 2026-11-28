@@ -115,6 +115,7 @@ def build_salesforce_update_tool(salesforce_client, max_writes_per_session: int 
         """
         sf_username = config.get("configurable", {}).get("sf_username")
         write_count: int = config.get("configurable", {}).get("write_count", 0)
+        raw_user_message: str | None = config.get("configurable", {}).get("raw_user_message")
 
         if not sf_username:
             return "System Error: Missing sf_username in configuration. Cannot execute on behalf of user."
@@ -123,8 +124,9 @@ def build_salesforce_update_tool(salesforce_client, max_writes_per_session: int 
         if err := single_record_guard(opportunity_id):
             return err
 
-        # ── Hard cap 2: no bulk intent in arguments ───────────────────────────
-        if err := bulk_intent_guard(new_status):
+        # ── Hard cap 2: no bulk intent in arguments or user prompt ───────────
+        combined_fields = " ".join(filter(None, [new_status, opportunity_name]))
+        if err := bulk_intent_guard(combined_fields, raw_user_message=raw_user_message, object_label="opportunity"):
             return err
 
         # ── Hard cap 3: session write ceiling ────────────────────────────────

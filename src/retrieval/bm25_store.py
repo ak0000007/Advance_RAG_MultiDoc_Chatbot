@@ -5,9 +5,11 @@ Uses BM25 (Okapi) scoring over pre-chunked LangChain Documents.
 Independent of any vector store — satisfies SRP and DIP.
 """
 
+import hashlib
 import json
 import logging
 import math
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -52,7 +54,7 @@ class BM25Store:
                 getattr(doc, "id", None)
                 or doc.metadata.get("chunk_id")
                 or doc.metadata.get("document_id")
-                or str(hash(doc.page_content))
+                or hashlib.sha256(doc.page_content.encode("utf-8")).hexdigest()
             )
 
         existing_keys = {_doc_key(d) for d in self._documents}
@@ -135,8 +137,8 @@ class BM25Store:
         return store
 
     def _tokenize(self, text: str) -> list[str]:
-        """Lowercase whitespace tokenizer. Good enough for BM25."""
-        return text.lower().split()
+        """Regex word tokenizer (strips punctuation while preserving alphanumeric tokens)."""
+        return re.findall(r"\b\w+\b", text.lower())
 
     def _build_index(self) -> None:
         self._doc_freqs = [

@@ -177,8 +177,8 @@ class TokenUsageCallbackHandler(AsyncCallbackHandler):
 
     def __init__(self, default_provider: str = "", default_model: str = ""):
         super().__init__()
-        self.default_provider = default_provider
-        self.default_model = default_model
+        self.default_provider = default_provider or ""
+        self.default_model = default_model or "gemini-3.6-flash"
         self.turn_usage = TurnUsage()
 
     def get_turn_usage(self) -> TurnUsage:
@@ -209,7 +209,7 @@ class TokenUsageCallbackHandler(AsyncCallbackHandler):
                         model = resp_meta["model"]
 
         if not model:
-            model = "gemini-3.6-flash"
+            model = self.default_model or "gemini-3.6-flash"
 
         # Content length heuristic fallback
         out_chars = 0
@@ -269,6 +269,8 @@ def collect_from_events(
     """
     Extract TurnUsage from a list of LangGraph astream_events v2 dictionaries.
     """
+    default_model = default_model or "gemini-3.6-flash"
+    default_provider = default_provider or ""
     usage = TurnUsage()
     for event in events:
         if event.get("event") == "on_chat_model_end":
@@ -395,15 +397,31 @@ async def record_turn_usage(
         )
 
 
+_QUOTA_LOCKS: dict[tuple[int, str], Any] = {}
+
+
+def _get_tenant_quota_lock(tenant_id: str):
+    import asyncio
+    loop = asyncio.get_running_loop()
+    key = (id(loop), tenant_id)
+    lock = _QUOTA_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _QUOTA_LOCKS[key] = lock
+    return lock
+
+
 async def check_tenant_quota(
     pool: Any,
     tenant_id: str,
     quota_daily: Optional[int],
     quota_monthly: Optional[int],
+    deployment_mode: Optional[str] = None,
 ) -> tuple[bool, Optional[str]]:
     """
     Check if a tenant has exceeded their daily or monthly token quota.
     Returns (allowed, error_reason).
+    In hosted_shared mode, fails closed with HTTP 503 if quota DB verification fails.
     """
     if not pool or not tenant_id:
         return True, None
@@ -411,46 +429,59 @@ async def check_tenant_quota(
     if quota_daily is None and quota_monthly is None:
         return True, None
 
-    try:
-        from src.audit.log import _get_conn
+    lock = _get_tenant_quota_lock(tenant_id)
+    async with lock:
+        try:
+            from src.audit.log import _get_conn
 
-        now_utc = datetime.now(timezone.utc)
+            now_utc = datetime.now(timezone.utc)
 
-        async with _get_conn(pool) as conn:
-            # 1. Check daily quota (from midnight UTC today)
-            if quota_daily is not None:
-                start_of_day = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-                cursor = await conn.execute(
-                    """
-                    SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
-                    FROM token_usage
-                    WHERE tenant_id = %s AND created_at >= %s;
-                    """,
-                    (tenant_id, start_of_day),
-                )
-                row = await cursor.fetchone()
-                daily_tokens = row[0] if row else 0
-                if daily_tokens >= quota_daily:
-                    return False, f"Daily token quota exceeded ({daily_tokens:,} / {quota_daily:,} tokens)."
+            async with _get_conn(pool) as conn:
+                # 1. Check daily quota (from midnight UTC today)
+                if quota_daily is not None:
+                    start_of_day = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+                    cursor = await conn.execute(
+                        """
+                        SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
+                        FROM token_usage
+                        WHERE tenant_id = %s AND created_at >= %s;
+                        """,
+                        (tenant_id, start_of_day),
+                    )
+                    row = await cursor.fetchone()
+                    daily_tokens = row[0] if row else 0
+                    if daily_tokens >= quota_daily:
+                        return False, f"Daily token quota exceeded ({daily_tokens:,} / {quota_daily:,} tokens)."
 
-            # 2. Check monthly quota (from 1st of month UTC)
-            if quota_monthly is not None:
-                start_of_month = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                cursor = await conn.execute(
-                    """
-                    SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
-                    FROM token_usage
-                    WHERE tenant_id = %s AND created_at >= %s;
-                    """,
-                    (tenant_id, start_of_month),
-                )
-                row = await cursor.fetchone()
-                monthly_tokens = row[0] if row else 0
-                if monthly_tokens >= quota_monthly:
-                    return False, f"Monthly token quota exceeded ({monthly_tokens:,} / {quota_monthly:,} tokens)."
+                # 2. Check monthly quota (from 1st of month UTC)
+                if quota_monthly is not None:
+                    start_of_month = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                    cursor = await conn.execute(
+                        """
+                        SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
+                        FROM token_usage
+                        WHERE tenant_id = %s AND created_at >= %s;
+                        """,
+                        (tenant_id, start_of_month),
+                    )
+                    row = await cursor.fetchone()
+                    monthly_tokens = row[0] if row else 0
+                    if monthly_tokens >= quota_monthly:
+                        return False, f"Monthly token quota exceeded ({monthly_tokens:,} / {quota_monthly:,} tokens)."
 
-        return True, None
+            return True, None
 
-    except Exception as exc:
-        logger.warning("Quota verification failed for tenant %s: %s. Permitting request.", tenant_id, exc)
-        return True, None
+        except Exception as exc:
+            mode = deployment_mode
+            if mode is None:
+                from src.config import settings
+                mode = getattr(settings, "deployment_mode", "self_hosted")
+            if mode == "hosted_shared":
+                from fastapi import HTTPException
+                logger.error("Quota verification failed for tenant %s in hosted_shared mode: %s", tenant_id, exc)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Token quota verification service unavailable. Please retry shortly.",
+                ) from exc
+            logger.warning("Quota verification failed for tenant %s: %s. Permitting request.", tenant_id, exc)
+            return True, None

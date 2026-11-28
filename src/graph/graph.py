@@ -233,17 +233,16 @@ def build_rag_graph(
                 from src.config import settings
                 verification_mode = getattr(settings, "citation_verification_mode", "flag")
 
-            if current_citations:
-                from src.retrieval.citations import verify_and_filter_inline_citations
-                verified_answer, _, verification_summary = verify_and_filter_inline_citations(
-                    raw_answer,
-                    current_citations,
-                    mode=verification_mode,
-                )
-                update["answer"] = verified_answer
+            from src.retrieval.citations import verify_and_filter_inline_citations
+            verified_answer, _, verification_summary = verify_and_filter_inline_citations(
+                raw_answer,
+                current_citations,
+                mode=verification_mode,
+            )
+            update["answer"] = verified_answer
+            if current_citations or verification_summary.get("total_inline_citations", 0) > 0:
                 update["citation_verification"] = verification_summary
             else:
-                update["answer"] = raw_answer
                 update["citation_verification"] = None
 
         return update
@@ -269,24 +268,13 @@ def build_rag_graph(
     _base_tool_node = ToolNode(tools)
 
     async def tool_node(state: RAGState, config: RunnableConfig = None):
-        # Record Prometheus metric for invoked tools
-        messages = state.get("messages", [])
-        if messages:
-            last_message = messages[-1]
-            tool_calls = getattr(last_message, "tool_calls", None) or []
-            for tc in tool_calls:
-                tc_name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
-                if tc_name:
-                    try:
-                        from src.telemetry_metrics import record_tool_call
-                        record_tool_call(str(tc_name))
-                    except Exception:
-                        pass
-
         write_count = state.get("write_count", 0)
         existing = config.get("configurable", {}) if config else {}
         sf_username = existing.get("sf_username") or state.get("sf_username")
+        raw_user_message = existing.get("raw_user_message") or state.get("question") or ""
         merged_configurable = {**existing, "write_count": write_count}
+        if raw_user_message:
+            merged_configurable["raw_user_message"] = raw_user_message
         if sf_username:
             merged_configurable["sf_username"] = sf_username
         for ctx_key in ("tenant_id", "sf_user_id", "sf_role", "sf_org_id"):
@@ -309,7 +297,10 @@ def build_rag_graph(
         for msg in messages:
             content = getattr(msg, "content", "")
             if isinstance(content, str) and "<document" in content:
-                if "Note: Relevance of these documents could not be fully confirmed." not in content:
+                if (
+                    "Note: Relevance of these documents could not be fully confirmed." not in content
+                    and "[UNVERIFIED RETRIEVAL" not in content
+                ):
                     citations.extend(extract_citations_from_text(content))
 
         if citations and isinstance(tool_result, dict):

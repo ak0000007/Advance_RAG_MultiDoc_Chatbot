@@ -190,7 +190,7 @@ def _prepare_core_dependencies(
             )
 
     if credential is not None:
-        retrieval_grader_llm = _build_llm(credential, structured_output=RetrievalGrade)
+        retrieval_grader_llm = _build_llm(credential, structured_output=ChunkGrade)
     else:
         fallback = "openai" if settings.openai_api_key else None
         retrieval_grader_llm = create_llm(
@@ -198,7 +198,7 @@ def _prepare_core_dependencies(
             fallback_provider=fallback,
             temperature=0.0,
             max_tokens=2048,
-            structured_output=RetrievalGrade,
+            structured_output=ChunkGrade,
         )
 
     api_key_val = settings.qdrant_api_key.get_secret_value() if settings.qdrant_api_key else None
@@ -211,8 +211,8 @@ def _prepare_core_dependencies(
 
     hybrid = HybridRetriever(
         retrievers=[
-            qdrant_store.as_dynamic_retriever(),
-            bm25_store.as_dynamic_retriever(),
+            qdrant_store.as_dynamic_retriever(base_search_kwargs={"k": 20}),
+            bm25_store.as_dynamic_retriever(base_search_kwargs={"k": 20}),
         ],
         final_k=20,
     )

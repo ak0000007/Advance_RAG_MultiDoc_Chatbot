@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from weakref import WeakKeyDictionary
 from langchain_core.documents import Document
 from langchain_core.runnables import RunnableLambda
 
@@ -65,14 +66,17 @@ class CrossEncoderReranker:
         self._device = device
         self._model = None  # Lazy-loaded
         self._thread_lock = threading.Lock()
-        self._async_lock: asyncio.Lock | None = None
+        self._async_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
     @property
     def async_lock(self) -> asyncio.Lock:
-        """Lazy-initialize asyncio.Lock on the active event loop."""
-        if self._async_lock is None:
-            self._async_lock = asyncio.Lock()
-        return self._async_lock
+        """Lazy-initialize an asyncio.Lock scoped to the active event loop."""
+        loop = asyncio.get_running_loop()
+        lock = self._async_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._async_locks[loop] = lock
+        return lock
 
     def _load_model(self):
         """Lazy-load the cross-encoder. Thread-safe double-checked locking."""
@@ -141,9 +145,14 @@ class CrossEncoderReranker:
 
         results = []
         for score, doc in scored[:top_k]:
-            # Attach score to metadata for debugging/observability
-            doc.metadata["rerank_score"] = float(score)
-            results.append(doc)
+            # Clone Document so shared BM25Store._documents metadata is never mutated in-place
+            results.append(
+                Document(
+                    page_content=doc.page_content,
+                    metadata={**doc.metadata, "rerank_score": float(score)},
+                    id=getattr(doc, "id", None),
+                )
+            )
 
         return results
 
@@ -154,6 +163,8 @@ class CrossEncoderReranker:
         top_k: int = 5,
     ) -> list[Document]:
         """Asynchronous wrapper for rerank, ensuring model is loaded safely."""
+        if not documents:
+            return []
         await self._load_model_async()
         return await asyncio.to_thread(self.rerank, query, documents, top_k=top_k)
 
@@ -263,10 +274,7 @@ class CrossEncoderReranker:
             return self.rerank(question, docs, top_k=top_k)
 
         async def _async_retrieve_and_rerank(inputs: dict) -> list[Document]:
-            # Step 1: Ensure CrossEncoder model is loaded safely without race conditions
-            await self._load_model_async()
-
-            # Step 2: Retrieve asynchronously using the original retriever
+            # Step 1: Retrieve asynchronously using the original retriever
             try:
                 if hasattr(retriever_runnable, "ainvoke"):
                     docs = await retriever_runnable.ainvoke(inputs)
@@ -286,7 +294,13 @@ class CrossEncoderReranker:
                 else:
                     raise
 
-            # Step 2: Rerank (CPU-bound cross-encoder inference offloaded to worker thread)
+            if not docs:
+                return []
+
+            # Step 2: Ensure CrossEncoder model is loaded safely only when docs exist
+            await self._load_model_async()
+
+            # Step 3: Rerank (CPU-bound cross-encoder inference offloaded to worker thread)
             question = (
                 inputs.get("question", "")
                 if isinstance(inputs, dict)

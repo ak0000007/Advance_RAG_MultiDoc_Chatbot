@@ -53,6 +53,9 @@ jobs:
           echo "No tests found in 'tests' directory."
         fi
 
+    - name: Verify README benchmark sync
+      run: python scripts/check_readme_sync.py
+
     - name: RAG retrieval eval regression gate (offline mock)
       env:
         PII_REDACTION_MODE: "redact"

@@ -278,14 +278,32 @@ def build_update_booking_tool(salesforce_client, max_writes_per_session: int = 5
         """
         sf_username = config.get("configurable", {}).get("sf_username")
         write_count: int = config.get("configurable", {}).get("write_count", 0)
+        raw_user_message: Optional[str] = config.get("configurable", {}).get("raw_user_message")
 
         if not sf_username:
             return "System Error: Missing sf_username in configuration."
 
         if err := single_record_guard(booking_id, expected_prefix=None):
             return err
-        if status and (err := bulk_intent_guard(status)):
-            return err
+        combined_fields = " ".join(
+            filter(
+                None,
+                [
+                    status,
+                    special_requests,
+                    purpose_of_visit,
+                    internal_notes,
+                    cancellation_reason,
+                    cancellation_types,
+                    booking_name,
+                    travel_start_date,
+                    travel_end_date,
+                ],
+            )
+        )
+        if combined_fields or raw_user_message:
+            if err := bulk_intent_guard(combined_fields, raw_user_message=raw_user_message, object_label="booking"):
+                return err
         if err := session_write_cap(write_count, max_writes_per_session):
             return err
 
@@ -367,12 +385,19 @@ def build_update_travel_package_tool(salesforce_client, max_writes_per_session: 
         """
         sf_username = config.get("configurable", {}).get("sf_username")
         write_count: int = config.get("configurable", {}).get("write_count", 0)
+        raw_user_message: Optional[str] = config.get("configurable", {}).get("raw_user_message")
 
         if not sf_username:
             return "System Error: Missing sf_username in configuration."
 
         if err := single_record_guard(package_id, expected_prefix=None):
             return err
+        combined_fields = " ".join(
+            filter(None, [name, package_name, difficulty_level, package_type, inclusions])
+        )
+        if combined_fields or raw_user_message:
+            if err := bulk_intent_guard(combined_fields, raw_user_message=raw_user_message, object_label="travel package"):
+                return err
         if err := session_write_cap(write_count, max_writes_per_session):
             return err
 
@@ -453,14 +478,32 @@ def build_update_payment_tool(salesforce_client, max_writes_per_session: int = 5
         """
         sf_username = config.get("configurable", {}).get("sf_username")
         write_count: int = config.get("configurable", {}).get("write_count", 0)
+        raw_user_message: Optional[str] = config.get("configurable", {}).get("raw_user_message")
 
         if not sf_username:
             return "System Error: Missing sf_username in configuration."
 
         if err := single_record_guard(payment_id, expected_prefix=None):
             return err
-        if status and (err := bulk_intent_guard(status)):
-            return err
+        combined_fields = " ".join(
+            filter(
+                None,
+                [
+                    status,
+                    payment_name,
+                    payment_date,
+                    method,
+                    gateway,
+                    transaction_id,
+                    receipt_number,
+                    failure_reason,
+                    refund_reference,
+                ],
+            )
+        )
+        if combined_fields or raw_user_message:
+            if err := bulk_intent_guard(combined_fields, raw_user_message=raw_user_message, object_label="payment"):
+                return err
         if err := session_write_cap(write_count, max_writes_per_session):
             return err
 
