@@ -37,6 +37,7 @@ psycopg-binary>=3.1.0
 psycopg-pool>=3.2.0
 alembic>=1.13.0
 langsmith>=0.1.0
+langfuse>=3.0.0
 prometheus-client>=0.20.0
 
 # Development & Testing (for test dependencies see pyproject.toml [project.optional-dependencies])

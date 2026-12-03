@@ -28,7 +28,7 @@ from langchain_core.messages import HumanMessage, AIMessage
 from langgraph.types import Command
 
 from src.config import settings
-from src.telemetry import generate_trace_id, get_tracer_callbacks
+from src.telemetry import generate_trace_id, get_tracer_callbacks, langfuse_trace_context
 from src.api.schemas import (
     ChatRequest,
     ChatResponse,
@@ -124,6 +124,7 @@ class AuthUser(str):
     sf_user_id: Optional[str]
     sf_role: Optional[str]
     sf_org_id: Optional[str]
+    sf_contact_id: Optional[str]
     api_key_id: Optional[str]
 
     def __new__(
@@ -133,6 +134,7 @@ class AuthUser(str):
         sf_user_id: Optional[str] = None,
         sf_role: Optional[str] = None,
         sf_org_id: Optional[str] = None,
+        sf_contact_id: Optional[str] = None,
         api_key_id: Optional[str] = None,
     ):
         obj = super().__new__(cls, username)
@@ -141,6 +143,7 @@ class AuthUser(str):
         obj.sf_user_id = sf_user_id
         obj.sf_role = sf_role
         obj.sf_org_id = sf_org_id
+        obj.sf_contact_id = sf_contact_id
         obj.api_key_id = api_key_id
         return obj
 
@@ -257,6 +260,7 @@ def _verify_salesforce_jwt(token: str) -> AuthUser:
     tenant_id = str(payload.get("tenant_id") or "default")
     sf_role = str(payload.get("sf_role") or "") if payload.get("sf_role") is not None else None
     sf_org_id = str(payload.get("sf_org_id") or "") if payload.get("sf_org_id") is not None else None
+    sf_contact_id = str(payload.get("sf_contact_id") or "") if payload.get("sf_contact_id") is not None else None
 
     return AuthUser(
         username=username,
@@ -264,6 +268,7 @@ def _verify_salesforce_jwt(token: str) -> AuthUser:
         sf_user_id=str(sf_user_id),
         sf_role=sf_role,
         sf_org_id=sf_org_id,
+        sf_contact_id=sf_contact_id,
     )
 
 
@@ -483,6 +488,7 @@ def _build_config(
     sf_user_id: str | None = None,
     sf_role: str | None = None,
     sf_org_id: str | None = None,
+    sf_contact_id: str | None = None,
     sf_auth_active: bool = False,
     provider: str | None = None,
     model: str | None = None,
@@ -507,9 +513,12 @@ def _build_config(
         metadata["sf_auth_active"] = True
 
     tags = ["advance-rag", "langgraph", endpoint]
+    if tenant_id:
+        tags.append(f"tenant:{tenant_id}")
+    trace_name = f"chat-{endpoint}"
     callbacks = get_tracer_callbacks(
         thread_id=thread_id,
-        run_name=f"rag-turn-{thread_id[:8]}",
+        run_name=trace_name,
         tags=tags,
         metadata=metadata,
         trace_id=tid,
@@ -539,15 +548,25 @@ def _build_config(
         configurable["sf_role"] = sf_role
     if sf_org_id:
         configurable["sf_org_id"] = sf_org_id
+    if sf_contact_id:
+        configurable["sf_contact_id"] = sf_contact_id
     if sf_auth_active:
         configurable["sf_auth_active"] = True
+
+    configurable["langfuse_context"] = {
+        "trace_name": trace_name,
+        "session_id": thread_id,
+        "user_id": sf_username or sf_user_id,
+        "tags": tags,
+        "metadata": metadata,
+    }
 
     return {
         "configurable": configurable,
         "callbacks": callbacks,
         "metadata": metadata,
         "tags": tags,
-        "run_name": f"rag-turn-{thread_id[:8]}",
+        "run_name": trace_name,
     }
 
 
@@ -744,6 +763,7 @@ def _prepare_chat_context(
     sf_user_id = getattr(auth_user, "sf_user_id", None)
     sf_role = getattr(auth_user, "sf_role", None)
     sf_org_id = getattr(auth_user, "sf_org_id", None)
+    sf_contact_id = getattr(auth_user, "sf_contact_id", None)
     sf_auth_active = (getattr(settings, "sf_auth_enabled", False) is True) or bool(sf_user_id)
 
     sf_username, tenant_id = _resolve_identity(auth_user)
@@ -771,6 +791,7 @@ def _prepare_chat_context(
         sf_user_id=sf_user_id,
         sf_role=sf_role,
         sf_org_id=sf_org_id,
+        sf_contact_id=sf_contact_id,
         sf_auth_active=sf_auth_active,
         provider=resolved_provider,
         model=resolved_model,
@@ -791,6 +812,8 @@ def _prepare_chat_context(
         inputs["sf_role"] = sf_role
     if sf_org_id:
         inputs["sf_org_id"] = sf_org_id
+    if sf_contact_id:
+        inputs["sf_contact_id"] = sf_contact_id
 
     # Stamp immutable thread owner (stripped of any client-influenced fields)
     if owner_tenant_id:
@@ -961,10 +984,12 @@ async def _run_and_respond(graph, inputs, config: dict, thread_id: str, pool: An
 
     # Run the graph; stream_mode="values" yields full state after each step.
     # astream finishes even when interrupted (GraphInterrupt is caught internally).
+    lf_ctx = config.get("configurable", {}).get("langfuse_context") or {}
     try:
         try:
-            async for _ in graph.astream(inputs, config, stream_mode="values"):
-                pass
+            with langfuse_trace_context(**lf_ctx):
+                async for _ in graph.astream(inputs, config, stream_mode="values"):
+                    pass
         except Exception as exc:
             if is_rate_limit_error(exc):
                 raise HTTPException(
@@ -1118,81 +1143,83 @@ async def _stream_graph_events(graph, inputs, config: dict, thread_id: str, pool
 
     captured_events: list[dict[str, Any]] = []
 
+    lf_ctx = config.get("configurable", {}).get("langfuse_context") or {}
     try:
-        async for event in graph.astream_events(inputs, config, version="v2"):
-            captured_events.append(event)
-            kind = event.get("event")
-            node = event.get("metadata", {}).get("langgraph_node", "")
+        with langfuse_trace_context(**lf_ctx):
+            async for event in graph.astream_events(inputs, config, version="v2"):
+                captured_events.append(event)
+                kind = event.get("event")
+                node = event.get("metadata", {}).get("langgraph_node", "")
 
-            # 1. Incremental Chat Model Tokens
-            if kind == "on_chat_model_stream":
-                # Only stream tokens from the conversational agent node (ignore router, tools, graders, rewriters)
-                if node != "agent":
-                    continue
-
-                chunk = event.get("data", {}).get("chunk")
-                if chunk is not None:
-                    # Skip tool call chunks (function calling fragments)
-                    if getattr(chunk, "tool_call_chunks", None):
+                # 1. Incremental Chat Model Tokens
+                if kind == "on_chat_model_stream":
+                    # Only stream tokens from the conversational agent node (ignore router, tools, graders, rewriters)
+                    if node != "agent":
                         continue
 
-                    content = getattr(chunk, "content", None)
-                    text = ""
-                    if isinstance(content, str):
-                        text = content
-                    elif isinstance(content, list):
-                        texts = [
-                            b.get("text", "") if isinstance(b, dict) else str(b)
-                            for b in content
-                        ]
-                        text = "".join(texts)
+                    chunk = event.get("data", {}).get("chunk")
+                    if chunk is not None:
+                        # Skip tool call chunks (function calling fragments)
+                        if getattr(chunk, "tool_call_chunks", None):
+                            continue
 
-                    if text:
-                        accumulated_answer.append(text)
-                        streamed_tokens += 1
-                        payload = json.dumps({"event": "token", "chunk": text})
-                        yield f"event: token\ndata: {payload}\n\n"
+                        content = getattr(chunk, "content", None)
+                        text = ""
+                        if isinstance(content, str):
+                            text = content
+                        elif isinstance(content, list):
+                            texts = [
+                                b.get("text", "") if isinstance(b, dict) else str(b)
+                                for b in content
+                            ]
+                            text = "".join(texts)
 
-                        if streamed_tokens >= settings.max_streaming_tokens:
-                            payload = json.dumps({
-                                "event": "status",
-                                "stage": "token_limit",
-                                "message": f"Token streaming safeguard reached ({settings.max_streaming_tokens} tokens).",
-                            })
-                            yield f"event: status\ndata: {payload}\n\n"
-                            break
+                        if text:
+                            accumulated_answer.append(text)
+                            streamed_tokens += 1
+                            payload = json.dumps({"event": "token", "chunk": text})
+                            yield f"event: token\ndata: {payload}\n\n"
 
-            # 2. Tool Start Progress
-            elif kind == "on_tool_start":
-                tool_name = event.get("name", "tool")
-                accumulated_answer.clear()
-                payload = json.dumps({
-                    "event": "status",
-                    "stage": "tool_start",
-                    "tool": tool_name,
-                    "message": f"Calling {tool_name}...",
-                })
-                yield f"event: status\ndata: {payload}\n\n"
+                            if streamed_tokens >= settings.max_streaming_tokens:
+                                payload = json.dumps({
+                                    "event": "status",
+                                    "stage": "token_limit",
+                                    "message": f"Token streaming safeguard reached ({settings.max_streaming_tokens} tokens).",
+                                })
+                                yield f"event: status\ndata: {payload}\n\n"
+                                break
 
-            # 3. Tool End Progress
-            elif kind == "on_tool_end":
-                tool_name = event.get("name", "tool")
-                payload = json.dumps({
-                    "event": "status",
-                    "stage": "tool_end",
-                    "tool": tool_name,
-                    "message": f"Completed {tool_name}",
-                })
-                yield f"event: status\ndata: {payload}\n\n"
+                # 2. Tool Start Progress
+                elif kind == "on_tool_start":
+                    tool_name = event.get("name", "tool")
+                    accumulated_answer.clear()
+                    payload = json.dumps({
+                        "event": "status",
+                        "stage": "tool_start",
+                        "tool": tool_name,
+                        "message": f"Calling {tool_name}...",
+                    })
+                    yield f"event: status\ndata: {payload}\n\n"
 
-            # 4. Intent Routing Status
-            elif kind == "on_chain_start" and node == "classify_intent":
-                payload = json.dumps({
-                    "event": "status",
-                    "stage": "routing",
-                    "message": "Classifying request intent...",
-                })
-                yield f"event: status\ndata: {payload}\n\n"
+                # 3. Tool End Progress
+                elif kind == "on_tool_end":
+                    tool_name = event.get("name", "tool")
+                    payload = json.dumps({
+                        "event": "status",
+                        "stage": "tool_end",
+                        "tool": tool_name,
+                        "message": f"Completed {tool_name}",
+                    })
+                    yield f"event: status\ndata: {payload}\n\n"
+
+                # 4. Intent Routing Status
+                elif kind == "on_chain_start" and node == "classify_intent":
+                    payload = json.dumps({
+                        "event": "status",
+                        "stage": "routing",
+                        "message": "Classifying request intent...",
+                    })
+                    yield f"event: status\ndata: {payload}\n\n"
 
         # After astream_events completes, calculate multi-stage usage and persist
         turn_usage = _compute_turn_usage()
@@ -1400,6 +1427,7 @@ async def resume_chat(
     caller_sf_user_id = getattr(auth_user, "sf_user_id", None)
     caller_sf_role = getattr(auth_user, "sf_role", None)
     caller_sf_org_id = getattr(auth_user, "sf_org_id", None)
+    caller_sf_contact_id = getattr(auth_user, "sf_contact_id", None)
     sf_auth_active = bool(settings.sf_auth_enabled or caller_sf_user_id)
 
     # Check tenant token quota
@@ -1426,6 +1454,7 @@ async def resume_chat(
         sf_user_id=caller_sf_user_id,
         sf_role=caller_sf_role,
         sf_org_id=caller_sf_org_id,
+        sf_contact_id=caller_sf_contact_id,
         sf_auth_active=sf_auth_active,
         provider=resolved_provider,
         model=resolved_model,
@@ -1481,6 +1510,7 @@ async def resume_chat_stream(
     caller_sf_user_id = getattr(auth_user, "sf_user_id", None)
     caller_sf_role = getattr(auth_user, "sf_role", None)
     caller_sf_org_id = getattr(auth_user, "sf_org_id", None)
+    caller_sf_contact_id = getattr(auth_user, "sf_contact_id", None)
     sf_auth_active = bool(settings.sf_auth_enabled or caller_sf_user_id)
 
     # Check tenant token quota
@@ -1507,6 +1537,7 @@ async def resume_chat_stream(
         sf_user_id=caller_sf_user_id,
         sf_role=caller_sf_role,
         sf_org_id=caller_sf_org_id,
+        sf_contact_id=caller_sf_contact_id,
         sf_auth_active=sf_auth_active,
         provider=resolved_provider,
         model=resolved_model,

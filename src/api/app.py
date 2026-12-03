@@ -125,6 +125,9 @@ async def lifespan(app: FastAPI):
     if sf_client is not None and hasattr(sf_client, "aclose"):
         await sf_client.aclose()
 
+    from src.telemetry import shutdown_telemetry
+    shutdown_telemetry()
+
 
 
 app = FastAPI(

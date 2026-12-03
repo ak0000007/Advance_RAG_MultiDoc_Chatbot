@@ -59,6 +59,7 @@ class RAGState(TypedDict, total=False):
     sf_user_id: str
     sf_role: str
     sf_org_id: str
+    sf_contact_id: str
 
     # Immutable thread owner identity (set at thread creation)
     owner_tenant_id: str

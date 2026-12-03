@@ -10,7 +10,7 @@ from src.config import settings
 # Default configuration
 # =========================================================
 
-DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 
@@ -39,7 +39,16 @@ def is_rate_limit_error(exc: Exception) -> bool:
     if exc_name in ("ResourceExhausted", "TooManyRequests", "RateLimitError"):
         return True
     msg = str(exc).lower()
-    if "429" in msg or "resourceexhausted" in msg or "quota exceeded" in msg or "rate limit" in msg:
+    if (
+        "429" in msg
+        or "503" in msg
+        or "resourceexhausted" in msg
+        or "quota exceeded" in msg
+        or "rate limit" in msg
+        or "service unavailable" in msg
+        or "high demand" in msg
+        or "unavailable" in msg
+    ):
         return True
     return False
 
@@ -103,7 +112,7 @@ def _create_gemini(
         "model": model,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "max_retries": 1,
+        "max_retries": 3,
     }
 
     google_api_key = _resolve_key(

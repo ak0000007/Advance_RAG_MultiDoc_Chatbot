@@ -1,11 +1,12 @@
 """
 Human-in-the-loop approval node for Salesforce write operations.
 
-Handles four action types dispatched from different update tools:
+Handles action types dispatched from update tools:
   - opportunity_update  (legacy, default)
   - booking_update
   - travel_package_update
   - payment_update
+  - sf_invocable_action (direct Apex @InvocableMethod + Autolaunched Flows)
 
 SRP: Single responsibility — interrupt / resume cycle for SF updates.
 DIP: Receives salesforce_client via factory injection.
@@ -63,6 +64,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
         approval_data: dict,
         idempotency_key: str,
         exec_username: str,
+        exec_contact_id: str | None = None,
     ) -> dict:
         """Call the correct client method based on action_type using verified caller identity."""
         if not exec_username:
@@ -101,6 +103,38 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                 payment_id=approval_data["record_id"],
                 update_fields=approval_data.get("update_fields", {}),
                 idempotency_key=idempotency_key,
+            )
+        elif action_type in ("sf_invocable_action", "agentforce_action"):
+            payload = dict(approval_data.get("update_fields", {}))
+
+            # Server-side double-confirmation: injected ONLY after human Approve!
+            confirm_param = approval_data.get("confirm_param")
+            if confirm_param:
+                payload[confirm_param] = True
+
+            # Server-side idempotency key for safe retries (e.g. AgentCreateBookingAction)
+            if approval_data.get("supports_idempotency_key"):
+                payload["idempotencyKey"] = idempotency_key
+
+            # Server-side verified Contact scoping (never spoofable across interrupts).
+            # Only for actions whose Apex Request declares verifiedContactId; others reject unknown inputs.
+            if exec_contact_id and approval_data.get("requires_contact_scope"):
+                payload["verifiedContactId"] = exec_contact_id
+
+            from src.config import settings
+            timeout = (
+                settings.sf_invocable_callout_timeout_seconds
+                if approval_data.get("has_callout")
+                else None
+            )
+            action_name = approval_data.get("action_name") or approval_data.get("apex_action") or ""
+            return await salesforce_client.invoke_salesforce_action(
+                username=username,
+                action_name=action_name,
+                action_kind=approval_data.get("action_kind", "apex"),
+                inputs=payload,
+                api_version=settings.sf_api_version,
+                timeout_seconds=timeout,
             )
         else:
             return {"isSuccess": False, "message": f"Unknown action_type: '{action_type}'."}
@@ -292,12 +326,18 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                     or state.get("sf_username")
                     or ""
                 )
+                exec_contact_id = (
+                    (config.get("configurable", {}).get("sf_contact_id") if config else None)
+                    or state.get("sf_contact_id")
+                    or None
+                )
                 try:
                     response = await _execute_update(
                         action_type,
                         approval_data,
                         idempotency_key,
                         exec_username=str(exec_username),
+                        exec_contact_id=str(exec_contact_id) if exec_contact_id else None,
                     )
                     if response.get("isSuccess"):
                         result = f"Success: {response.get('message')}"

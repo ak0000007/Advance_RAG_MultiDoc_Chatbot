@@ -32,8 +32,9 @@ from src.tools.travel_tools import (
     build_update_travel_package_tool,
     build_update_payment_tool,
 )
+from src.tools.agentforce_tools import build_agentforce_tools
 from src.graph.approval import build_human_approval_node
-from src.graph.graph import build_rag_graph
+from src.graph.graph import SYSTEM_PROMPT, build_rag_graph
 from src.config import settings
 
 
@@ -325,11 +326,32 @@ def build_graph_with_client(
                 max_writes_per_session=settings.max_writes_per_session,
             )
 
+        if settings.sf_invocable_actions_enabled:
+            tools.extend(
+                build_agentforce_tools(
+                    sf_client,
+                    max_writes_per_session=settings.max_writes_per_session,
+                    include_writes=settings.writes_enabled,
+                )
+            )
+            if settings.writes_enabled and human_approval_node is None:
+                human_approval_node = build_human_approval_node(
+                    sf_client,
+                    pool=pool,
+                    max_writes_per_session=settings.max_writes_per_session,
+                )
+
+    effective_prompt = SYSTEM_PROMPT
+    if sf_client and settings.sf_invocable_actions_enabled:
+        from src.graph.prompts import INVOCABLE_ACTIONS_PROMPT_ADDENDUM
+        effective_prompt = SYSTEM_PROMPT + INVOCABLE_ACTIONS_PROMPT_ADDENDUM
+
     graph = build_rag_graph(
         llm=llm,
         tools=tools,
         checkpointer=checkpointer,
         human_approval_node=human_approval_node,
+        system_prompt=effective_prompt,
     )
 
     return graph
@@ -348,7 +370,12 @@ def build_multi_agent_graph(
       - travel_agent: get_booking, update_booking, get_travel_packages, update_travel_package, get_payments, update_payment
       - docs_agent: search_documents (no write tools, no approval node)
     """
-    from src.graph.prompts import CRM_SYSTEM_PROMPT, TRAVEL_SYSTEM_PROMPT, DOCS_SYSTEM_PROMPT
+    from src.graph.prompts import (
+        CRM_SYSTEM_PROMPT,
+        TRAVEL_SYSTEM_PROMPT,
+        DOCS_SYSTEM_PROMPT,
+        INVOCABLE_ACTIONS_PROMPT_ADDENDUM,
+    )
     from src.graph.orchestrator import build_orchestrator_graph
 
     # Handle if checkpointer was passed as 2nd positional argument
@@ -398,6 +425,22 @@ def build_multi_agent_graph(
                 max_writes_per_session=settings.max_writes_per_session,
             )
 
+        if settings.sf_invocable_actions_enabled:
+            travel_tools.extend(
+                build_agentforce_tools(
+                    sf_client,
+                    max_writes_per_session=settings.max_writes_per_session,
+                    domains=("discover", "flights_stays", "booking_ops", "my_trip", "cancel_refund", "support"),
+                    include_writes=settings.writes_enabled,
+                )
+            )
+            if settings.writes_enabled and travel_approval_node is None:
+                travel_approval_node = build_human_approval_node(
+                    sf_client,
+                    pool=pool,
+                    max_writes_per_session=settings.max_writes_per_session,
+                )
+
     # 3. Docs Specialist Tools
     docs_tools = [qdrant_tool]
 
@@ -422,12 +465,23 @@ def build_multi_agent_graph(
         system_prompt=CRM_SYSTEM_PROMPT,
     )
 
+    effective_travel_prompt = (
+        TRAVEL_SYSTEM_PROMPT + INVOCABLE_ACTIONS_PROMPT_ADDENDUM
+        if (sf_client and settings.sf_invocable_actions_enabled)
+        else TRAVEL_SYSTEM_PROMPT
+    )
+    effective_multi_prompt = (
+        SYSTEM_PROMPT + INVOCABLE_ACTIONS_PROMPT_ADDENDUM
+        if (sf_client and settings.sf_invocable_actions_enabled)
+        else SYSTEM_PROMPT
+    )
+
     travel_graph = build_rag_graph(
         llm=llm,
         tools=travel_tools,
         checkpointer=checkpointer,
         human_approval_node=travel_approval_node,
-        system_prompt=TRAVEL_SYSTEM_PROMPT,
+        system_prompt=effective_travel_prompt,
     )
 
     docs_graph = build_rag_graph(
@@ -443,6 +497,7 @@ def build_multi_agent_graph(
         tools=multi_tools,
         checkpointer=checkpointer,
         human_approval_node=multi_approval_node,
+        system_prompt=effective_multi_prompt,
     )
 
     return build_orchestrator_graph(

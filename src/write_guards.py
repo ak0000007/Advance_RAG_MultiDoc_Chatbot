@@ -90,6 +90,41 @@ def single_record_guard(record_id: str, expected_prefix: Optional[str] = _SF_OPP
     return None  # guard passed
 
 
+def single_reference_guard(reference: str, label: str = "record") -> Optional[str]:
+    """
+    Enforce that exactly ONE valid record reference (booking number like BK-000042 or Salesforce ID)
+    was supplied without multi-record separators or wildcards.
+    """
+    raw = (reference or "").strip()
+    if not raw:
+        return f"Validation error: {label} reference is required."
+
+    if "," in raw or ";" in raw:
+        return (
+            "Hard cap: this tool updates exactly ONE record per call. "
+            "Multiple references were supplied. Please call the tool once per record."
+        )
+
+    tokens = raw.split()
+    if len(tokens) > 1:
+        return (
+            "Hard cap: this tool updates exactly ONE record per call. "
+            f"Received {len(tokens)} tokens. Call the tool once per record."
+        )
+
+    single = tokens[0]
+    if single in ("*", "%", "all", "ALL"):
+        return (
+            "Hard cap: wildcard or 'all' is not allowed. "
+            f"Provide a single {label} reference."
+        )
+
+    if not re.match(r"^[a-zA-Z0-9_-]{2,64}$", single):
+        return f"Validation error: '{single}' is not a valid single {label} reference."
+
+    return None
+
+
 def bulk_intent_guard(
     new_status: str,
     raw_user_message: Optional[str] = None,

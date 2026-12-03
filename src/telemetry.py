@@ -14,6 +14,7 @@ BEFORE any LangChain import.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
 import os
 import time
@@ -31,6 +32,14 @@ from src.telemetry_metrics import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def is_langfuse_enabled() -> bool:
+    """Return True if Langfuse tracing is enabled via settings or environment."""
+    return bool(
+        settings.langfuse_enabled
+        or os.getenv("LANGFUSE_ENABLED", "").lower() in ("true", "1", "yes")
+    )
 
 
 def generate_trace_id() -> str:
@@ -69,7 +78,7 @@ def setup_telemetry() -> None:
             os.environ.setdefault("LANGCHAIN_ENDPOINT", endpoint)
 
     # 2. Langfuse
-    if settings.langfuse_enabled or os.getenv("LANGFUSE_ENABLED", "").lower() in ("true", "1", "yes"):
+    if is_langfuse_enabled():
         public_key = settings.langfuse_public_key or os.getenv("LANGFUSE_PUBLIC_KEY")
         if public_key:
             os.environ.setdefault("LANGFUSE_PUBLIC_KEY", public_key)
@@ -80,9 +89,16 @@ def setup_telemetry() -> None:
         )
         if secret_key:
             os.environ.setdefault("LANGFUSE_SECRET_KEY", secret_key)
-        host = settings.langfuse_host or os.getenv("LANGFUSE_HOST")
+        host = settings.langfuse_host or os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL")
         if host:
             os.environ.setdefault("LANGFUSE_HOST", host)
+            os.environ.setdefault("LANGFUSE_BASE_URL", host)
+        try:
+            from langfuse import get_client  # type: ignore
+
+            get_client()
+        except Exception as exc:
+            logger.debug("Langfuse client eager init skipped: %s", exc)
 
     # 3. OpenTelemetry
     if settings.otel_enabled or os.getenv("OTEL_ENABLED", "").lower() in ("true", "1", "yes"):
@@ -248,34 +264,112 @@ def get_tracer_callbacks(
     ]
 
     # Langfuse Integration
-    if settings.langfuse_enabled or os.getenv("LANGFUSE_ENABLED", "").lower() in ("true", "1", "yes"):
-        try:
-            from langfuse.callback import CallbackHandler as LangfuseCallbackHandler  # type: ignore
+    if is_langfuse_enabled():
+        public_key = settings.langfuse_public_key or os.getenv("LANGFUSE_PUBLIC_KEY")
+        secret_key = (
+            settings.langfuse_secret_key.get_secret_value()
+            if settings.langfuse_secret_key
+            else os.getenv("LANGFUSE_SECRET_KEY")
+        )
+        host = settings.langfuse_host or os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL")
 
-            public_key = settings.langfuse_public_key or os.getenv("LANGFUSE_PUBLIC_KEY")
-            secret_key = (
-                settings.langfuse_secret_key.get_secret_value()
-                if settings.langfuse_secret_key
-                else os.getenv("LANGFUSE_SECRET_KEY")
-            )
-            host = settings.langfuse_host or os.getenv("LANGFUSE_HOST")
-            callbacks.append(
-                LangfuseCallbackHandler(
-                    public_key=public_key,
-                    secret_key=secret_key,
-                    host=host,
-                    session_id=thread_id,
-                    trace_name=run_name,
-                    tags=tags,
-                    metadata=metadata,
-                )
-            )
+        if public_key:
+            os.environ.setdefault("LANGFUSE_PUBLIC_KEY", public_key)
+        if secret_key:
+            os.environ.setdefault("LANGFUSE_SECRET_KEY", secret_key)
+        if host:
+            os.environ.setdefault("LANGFUSE_HOST", host)
+            os.environ.setdefault("LANGFUSE_BASE_URL", host)
+
+        try:
+            # Langfuse v3+ (SDK reads LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_BASE_URL)
+            from langfuse.langchain import CallbackHandler as LangfuseV3Handler  # type: ignore
+
+            callbacks.append(LangfuseV3Handler())
         except ImportError:
-            logger.warning(
-                "Langfuse is enabled in settings, but 'langfuse' package is not installed. "
-                "Install with `pip install langfuse` to enable Langfuse tracing."
-            )
+            try:
+                from langfuse.callback import CallbackHandler as LangfuseV2Handler  # type: ignore
+
+                callbacks.append(
+                    LangfuseV2Handler(
+                        public_key=public_key,
+                        secret_key=secret_key,
+                        host=host,
+                        session_id=thread_id,
+                        trace_name=run_name,
+                        tags=tags,
+                        metadata=metadata,
+                    )
+                )
+            except ImportError:
+                logger.warning(
+                    "Langfuse is enabled in settings, but 'langfuse' package is not installed. "
+                    "Install with `pip install langfuse` to enable Langfuse tracing."
+                )
+            except Exception as e:
+                logger.warning("Failed to initialize Langfuse callback handler: %s", e)
         except Exception as e:
             logger.warning("Failed to initialize Langfuse callback handler: %s", e)
 
     return callbacks
+
+
+def langfuse_trace_context(
+    *,
+    trace_name: Optional[str] = None,
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    tags: Optional[list[str]] = None,
+    metadata: Optional[dict[str, Any]] = None,
+):
+    """
+    Context manager that propagates Langfuse v3+ trace attributes (session_id,
+    user_id, trace_name, tags, environment, metadata) to all nested observations.
+    Returns a no-op nullcontext when Langfuse is disabled or unavailable.
+    """
+    if not is_langfuse_enabled():
+        return nullcontext()
+
+    try:
+        from langfuse import propagate_attributes  # type: ignore
+
+        safe_meta = (
+            {str(k): str(v)[:200] for k, v in metadata.items() if v is not None}
+            if metadata
+            else None
+        )
+        return propagate_attributes(
+            trace_name=trace_name,
+            session_id=session_id,
+            user_id=user_id,
+            tags=tags,
+            metadata=safe_meta,
+            environment=getattr(settings, "environment", None),
+        )
+    except Exception as exc:
+        logger.debug("Langfuse propagate_attributes unavailable: %s", exc)
+        return nullcontext()
+
+
+def flush_telemetry() -> None:
+    """Flush buffered Langfuse telemetry spans (safe no-op if disabled)."""
+    if not is_langfuse_enabled():
+        return
+    try:
+        from langfuse import get_client  # type: ignore
+
+        get_client().flush()
+    except Exception as exc:
+        logger.debug("Langfuse flush skipped: %s", exc)
+
+
+def shutdown_telemetry() -> None:
+    """Flush and shut down Langfuse client cleanly on application exit."""
+    if not is_langfuse_enabled():
+        return
+    try:
+        from langfuse import get_client  # type: ignore
+
+        get_client().shutdown()
+    except Exception as exc:
+        logger.debug("Langfuse shutdown skipped: %s", exc)

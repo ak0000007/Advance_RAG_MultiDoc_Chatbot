@@ -30,6 +30,7 @@ _TOKEN_TTL = 240
 # resp.json() then decodes the outer envelope, returning a Python str.
 # This helper unwraps that second layer when present.
 _SF_ID_RE = re.compile(r'^[a-zA-Z0-9]{15}([a-zA-Z0-9]{3})?$')
+_SF_API_VERSION_RE = re.compile(r'^v\d{2,3}\.\d$')
 _ALLOWED_SOBJECTS = frozenset({
     "Booking__c",
     "Travel_Booking__c",
@@ -39,6 +40,106 @@ _ALLOWED_SOBJECTS = frozenset({
     "Account",
     "Contact",
 })
+
+# Security Allowlist for direct Invocable Actions REST API (/actions/custom/apex|flow/...).
+# Internal helper invocables (NotificationService, FlightSearchController, *Serializer,
+# MessagingEndUserContactResolver) are intentionally excluded.
+_ALLOWED_APEX_ACTIONS = frozenset({
+    "AgentSearchTripsAction",
+    "AgentQuoteTripAction",
+    "AgentFlightSearchAction",
+    "AgentHotelSearchAction",
+    "AgentCreateBookingAction",
+    "AgentAddHotelAction",
+    "AgentCreatePaymentLinkAction",
+    "AgentSendNotificationAction",
+    "AgentGetBookingAction",
+    "AgentItineraryAction",
+    "AgentDocumentsAction",
+    "AgentVisaStatusAction",
+    "AgentCancellationPreviewAction",
+    "AgentCancelBookingAction",
+    "AgentRefundStatusAction",
+    "AgentReviewSubmitAction",
+    "AgentCreateCaseAction",
+    "ItineraryPromptService",
+    "ItineraryService",
+})
+
+_ALLOWED_FLOW_ACTIONS: frozenset[str] = frozenset()
+
+
+def _parse_invocable_response(resp: httpx.Response) -> dict[str, Any]:
+    """
+    Unwrap Salesforce's two-layer Invocable Action REST response:
+      Layer 1 (Salesforce platform): [{"actionName", "isSuccess", "errors", "outputValues"}]
+      Layer 2 (AgentActionSupport DTO): outputValues = {"success": bool, "message": str, "data": json_str}
+    Normalizes into uniform client dict: {isSuccess, statusCode, message, data, rawOutput}.
+    """
+    status = getattr(resp, "status_code", 500)
+    try:
+        body = resp.json()
+    except (json.JSONDecodeError, ValueError):
+        text = getattr(resp, "text", "")
+        return {
+            "isSuccess": False,
+            "statusCode": status,
+            "message": text[:500] if text else f"HTTP {status} non-JSON response",
+            "data": None,
+        }
+
+    if status >= 400:
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            msg = "; ".join(str(e.get("message") or e.get("errorCode") or e) for e in body)
+            code = body[0].get("errorCode")
+        elif isinstance(body, dict):
+            msg = str(body.get("message") or body)
+            code = body.get("errorCode")
+        else:
+            msg, code = str(body)[:500], None
+        return {
+            "isSuccess": False,
+            "statusCode": status,
+            "errorCode": code,
+            "message": msg or f"HTTP {status} Salesforce error",
+            "data": None,
+        }
+
+    item = body[0] if isinstance(body, list) and body else (body if isinstance(body, dict) else {})
+    if not item.get("isSuccess", False):
+        errs = item.get("errors") or []
+        err_msg = "; ".join(
+            str(e.get("message") or e.get("statusCode") or e) if isinstance(e, dict) else str(e)
+            for e in errs
+        )
+        return {
+            "isSuccess": False,
+            "statusCode": status,
+            "message": err_msg or "Salesforce Invocable Action execution failed.",
+            "data": None,
+        }
+
+    outputs = item.get("outputValues") or {}
+    biz_ok = outputs.get("success")
+    if biz_ok is None:
+        # Utility invocables / Flows that omit a boolean 'success' output field
+        biz_ok = True
+
+    raw_data = outputs.get("data")
+    parsed_data = raw_data
+    if isinstance(raw_data, str) and raw_data.strip():
+        try:
+            parsed_data = json.loads(raw_data)
+        except (json.JSONDecodeError, ValueError):
+            parsed_data = raw_data
+
+    return {
+        "isSuccess": bool(biz_ok),
+        "statusCode": status,
+        "message": str(outputs.get("message") or ""),
+        "data": parsed_data,
+        "rawOutput": outputs,
+    }
 
 
 def _parse_api_response(resp: httpx.Response) -> dict[str, Any]:
@@ -501,3 +602,59 @@ class SalesforceAsyncClient:
             if "RecordId" in r:
                 result[r["RecordId"]] = bool(r.get("HasReadAccess", False))
         return result
+
+    # ── Direct Invocable Actions (Apex @InvocableMethod + Autolaunched Flows) ──
+
+    def _validate_invocable_target(self, action_name: str, action_kind: str, api_version: str) -> None:
+        if action_kind not in ("apex", "flow"):
+            raise ValueError(f"Unsupported invocable action_kind: '{action_kind}'.")
+        if not _SF_API_VERSION_RE.match(api_version):
+            raise ValueError(f"Invalid Salesforce API version: '{api_version}'.")
+        allowed = _ALLOWED_APEX_ACTIONS if action_kind == "apex" else _ALLOWED_FLOW_ACTIONS
+        if action_name not in allowed:
+            raise ValueError(f"Salesforce {action_kind} action '{action_name}' is not in the security allowlist.")
+
+    async def invoke_salesforce_action(
+        self,
+        username: str,
+        action_name: str,
+        inputs: dict[str, Any],
+        *,
+        action_kind: str = "apex",
+        api_version: str = "v63.0",
+        timeout_seconds: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """
+        Invoke an allowlisted Salesforce @InvocableMethod Apex class or active Autolaunched Flow
+        directly via /services/data/{api_version}/actions/custom/{apex|flow}/{action_name}
+        (1x LLM cost — bypasses Agentforce Agent API).
+        """
+        self._validate_invocable_target(action_name, action_kind, api_version)
+        clean_inputs = {k: v for k, v in (inputs or {}).items() if v is not None and v != ""}
+        url = f"{self.domain}/services/data/{api_version}/actions/custom/{action_kind}/{action_name}"
+        kwargs: dict[str, Any] = {
+            "extra_headers": {"Content-Type": "application/json"},
+            "json": {"inputs": [clean_inputs]},
+        }
+        if timeout_seconds is not None:
+            kwargs["timeout"] = httpx.Timeout(timeout_seconds)
+
+        resp = await self._authed_request("post", url, username, **kwargs)
+        if resp.status_code >= 500:
+            resp.raise_for_status()
+        return _parse_invocable_response(resp)
+
+    async def describe_invocable_action(
+        self,
+        username: str,
+        action_name: str,
+        *,
+        action_kind: str = "apex",
+        api_version: str = "v63.0",
+    ) -> dict[str, Any]:
+        """GET /services/data/{api_version}/actions/custom/{apex|flow}/{action_name} metadata."""
+        self._validate_invocable_target(action_name, action_kind, api_version)
+        url = f"{self.domain}/services/data/{api_version}/actions/custom/{action_kind}/{action_name}"
+        resp = await self._authed_request("get", url, username)
+        resp.raise_for_status()
+        return resp.json()

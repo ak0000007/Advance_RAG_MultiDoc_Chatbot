@@ -463,3 +463,166 @@ class MockSalesforceAsyncClient:
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         await self.aclose()
 
+    # ── Direct Invocable Actions Replica (Apex + Flow) ────────────────────────
+
+    async def invoke_salesforce_action(
+        self,
+        username: str,
+        action_name: str,
+        inputs: dict[str, Any],
+        *,
+        action_kind: str = "apex",
+        api_version: str = "v63.0",
+        timeout_seconds: Optional[float] = None,
+    ) -> dict[str, Any]:
+        from src.clients.salesforce_client import _ALLOWED_APEX_ACTIONS, _ALLOWED_FLOW_ACTIONS
+
+        if action_kind not in ("apex", "flow"):
+            raise ValueError(f"Unsupported invocable action_kind: '{action_kind}'.")
+        allowed = _ALLOWED_APEX_ACTIONS if action_kind == "apex" else _ALLOWED_FLOW_ACTIONS
+        if action_name not in allowed:
+            raise ValueError(f"Salesforce {action_kind} action '{action_name}' is not in the security allowlist.")
+
+        clean_inputs = {k: v for k, v in (inputs or {}).items() if v is not None and v != ""}
+        call_info = {
+            "method": "invoke_salesforce_action",
+            "username": username,
+            "action_name": action_name,
+            "action_kind": action_kind,
+            "api_version": api_version,
+            "timeout_seconds": timeout_seconds,
+            "inputs": clean_inputs,
+        }
+        self.call_history.append(call_info)
+
+        if action_name == "AgentSearchTripsAction":
+            dest = (clean_inputs.get("destinationName") or "").lower()
+            departures = [
+                {
+                    "departureId": "a055g000001DEP0001",
+                    "packageId": p["Id"],
+                    "packageName": p["Name"],
+                    "destination": "Kyoto, Japan" if "swiss" not in p["Name"].lower() else "Swiss Alps",
+                    "seatsAvailable": 8,
+                    "pricePerPerson": p["Base_Price__c"],
+                    "currency": "INR",
+                }
+                for p in self.packages
+                if not dest or dest in p["Name"].lower() or dest in "kyoto japan bali swiss"
+            ]
+            return {
+                "isSuccess": True,
+                "statusCode": 200,
+                "message": f"Found {len(departures)} bookable departure(s).",
+                "data": {"departures": departures},
+                "rawOutput": {"success": True},
+            }
+
+        if action_name == "AgentQuoteTripAction":
+            travellers = int(clean_inputs.get("travellers") or 1)
+            base = 92500.0 * travellers
+            return {
+                "isSuccess": True,
+                "statusCode": 200,
+                "message": f"Quote for {travellers} traveller(s): INR {base:.2f}.",
+                "data": {
+                    "departureId": clean_inputs.get("departureId"),
+                    "travellers": travellers,
+                    "perPerson": 92500.0,
+                    "baseAmount": base,
+                    "taxAmount": 0.0,
+                    "feeAmount": 0.0,
+                    "total": base,
+                    "currency": "INR",
+                    "displayCurrency": clean_inputs.get("currencyCode") or "INR",
+                },
+                "rawOutput": {"success": True},
+            }
+
+        if action_name == "AgentCancellationPreviewAction":
+            ref = clean_inputs.get("bookingReference", "")
+            matched = next(
+                (b for b in self.bookings if b["Id"] == ref or b["Name"].lower() == ref.lower()),
+                None,
+            )
+            if not matched:
+                return {"isSuccess": False, "statusCode": 200, "message": f"No booking was found for \"{ref}\".", "data": None}
+            if matched.get("Status__c") == "Cancelled":
+                return {"isSuccess": False, "statusCode": 200, "message": f"Booking {matched['Name']} is already cancelled.", "data": None}
+            return {
+                "isSuccess": True,
+                "statusCode": 200,
+                "message": f"If cancelled today, the penalty is 25% (INR 46250.00) and the refund is 75% (INR 138750.00), normally settled within 7 days.",
+                "data": {
+                    "bookingId": matched["Id"],
+                    "bookingName": matched["Name"],
+                    "penaltyPercentage": 25,
+                    "penaltyAmount": 46250.0,
+                    "refundPercentage": 75,
+                    "refundAmount": 138750.0,
+                    "hasRefundSlab": True,
+                },
+                "rawOutput": {"success": True},
+            }
+
+        if action_name == "AgentCancelBookingAction":
+            self.mutation_history.append(call_info)
+            if clean_inputs.get("confirmCancellation") is not True:
+                return {"isSuccess": False, "statusCode": 200, "message": "Nothing was cancelled. Confirm Cancellation must be true.", "data": None}
+            ref = clean_inputs.get("bookingReference", "")
+            matched = next(
+                (b for b in self.bookings if b["Id"] == ref or b["Name"].lower() == ref.lower()),
+                None,
+            )
+            if not matched:
+                return {"isSuccess": False, "statusCode": 200, "message": f"No booking was found for \"{ref}\".", "data": None}
+            matched["Status__c"] = "Cancelled"
+            matched["status"] = "Cancelled"
+            matched["Cancellation_Reason__c"] = clean_inputs.get("reason", "")
+            return {
+                "isSuccess": True,
+                "statusCode": 200,
+                "message": f"Booking {matched['Name']} is cancelled. The refund is INR 138750.00 with status Initiated.",
+                "data": {"bookingId": matched["Id"], "bookingName": matched["Name"], "bookingStatus": "Cancelled", "refundAmount": 138750.0, "refundStatus": "Initiated"},
+                "rawOutput": {"success": True},
+            }
+
+        if action_name == "AgentCreateBookingAction":
+            self.mutation_history.append(call_info)
+            if clean_inputs.get("confirmBooking") is not True:
+                return {"isSuccess": False, "statusCode": 200, "message": "Confirm Booking must be true.", "data": None}
+            new_bk = {
+                "Id": f"a005g00000{len(self.bookings) + 1:07d}",
+                "id": f"a005g00000{len(self.bookings) + 1:07d}",
+                "Name": f"BK-00000{len(self.bookings) + 1}",
+                "Status__c": "Confirmed",
+                "status": "Confirmed",
+                "AgentIdempotencyKey__c": clean_inputs.get("idempotencyKey"),
+            }
+            self.bookings.append(new_bk)
+            return {
+                "isSuccess": True,
+                "statusCode": 200,
+                "message": f"Booking {new_bk['Name']} is reserved and seats are held.",
+                "data": {"bookingId": new_bk["Id"], "bookingName": new_bk["Name"], "status": "Confirmed", "replayed": False},
+                "rawOutput": {"success": True},
+            }
+
+        if action_name == "AgentGetBookingAction":
+            ref = clean_inputs.get("bookingReference", "")
+            matched = next(
+                (b for b in self.bookings if b["Id"] == ref or b["Name"].lower() == ref.lower()),
+                None,
+            )
+            if not matched:
+                return {"isSuccess": False, "statusCode": 200, "message": f"No booking was found for \"{ref}\".", "data": None}
+            return {"isSuccess": True, "statusCode": 200, "message": f"Booking {matched['Name']} is {matched.get('Status__c')}.", "data": dict(matched), "rawOutput": {"success": True}}
+
+        return {
+            "isSuccess": True,
+            "statusCode": 200,
+            "message": f"Executed {action_name} successfully.",
+            "data": dict(clean_inputs),
+            "rawOutput": {"success": True},
+        }
+

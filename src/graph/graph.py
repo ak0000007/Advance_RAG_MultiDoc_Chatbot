@@ -210,6 +210,9 @@ def build_rag_graph(
         username = (config.get("configurable", {}).get("sf_username") if config else None) or state.get("sf_username")
         if username:
             update["sf_username"] = username
+        contact_id = (config.get("configurable", {}).get("sf_contact_id") if config else None) or state.get("sf_contact_id")
+        if contact_id:
+            update["sf_contact_id"] = contact_id
 
         if not response.tool_calls and response.content:
             if isinstance(response.content, list):
@@ -277,7 +280,7 @@ def build_rag_graph(
             merged_configurable["raw_user_message"] = raw_user_message
         if sf_username:
             merged_configurable["sf_username"] = sf_username
-        for ctx_key in ("tenant_id", "sf_user_id", "sf_role", "sf_org_id"):
+        for ctx_key in ("tenant_id", "sf_user_id", "sf_role", "sf_org_id", "sf_contact_id"):
             ctx_val = existing.get(ctx_key) or state.get(ctx_key)
             if ctx_val:
                 merged_configurable[ctx_key] = ctx_val

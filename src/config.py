@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
-from typing import Literal, Any
+from typing import Annotated, Literal, Any
 from pydantic import SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 class Settings(BaseSettings):
     google_api_key: SecretStr | None = None
@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     sf_private_key_path: str | None = None
     sf_domain: str = "https://your-domain.my.salesforce.com"
 
+    # Direct Salesforce Invocable Actions Bridge (Apex @InvocableMethod + Autolaunched Flows)
+    sf_api_version: str = "v63.0"
+    sf_invocable_actions_enabled: bool = True
+    sf_invocable_customer_context: bool = False
+    sf_invocable_callout_timeout_seconds: float = 25.0
+    sf_invocable_verify_schemas_on_startup: bool = False
+
     # Salesforce Record-Level Access Control & Short-Lived User JWT Auth
     sf_auth_enabled: bool = False
     sf_jwt_public_key: SecretStr | None = None
@@ -45,7 +52,7 @@ class Settings(BaseSettings):
     # API Authentication & Security
     api_secret_key: SecretStr | None = None
     sf_default_username: str | None = None
-    api_key_mapping: dict[str, Any] = {}
+    api_key_mapping: Annotated[dict[str, Any], NoDecode] = {}
 
     # LLM Provider, Deployment Topology & BYOK Credential Isolation
     llm_provider: str = "google"
@@ -134,6 +141,9 @@ class Settings(BaseSettings):
         "otel_enabled",
         "mock_salesforce",
         "sf_auth_enabled",
+        "sf_invocable_actions_enabled",
+        "sf_invocable_customer_context",
+        "sf_invocable_verify_schemas_on_startup",
         "use_reranker",
         "dev_mode",
         "allow_unowned_threads",
