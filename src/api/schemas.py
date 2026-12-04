@@ -36,11 +36,6 @@ class ChatRequest(BaseModel):
         ),
     )
 
-    sf_username: str | None = Field(
-        default=None,
-        description="DEPRECATED: Salesforce username. Ignored unless DEV_MODE=true.",
-    )
-
     trace_id: str | None = Field(
         default=None,
         description="Optional distributed trace identifier for end-to-end request correlation.",

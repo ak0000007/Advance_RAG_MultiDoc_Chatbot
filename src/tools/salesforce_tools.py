@@ -8,6 +8,7 @@ import re
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 
+from src.clients.salesforce_client import extract_delegated_sf_kwargs
 from src.tools.travel_tools import _sanitize_field
 from src.write_guards import single_record_guard, bulk_intent_guard, session_write_cap
 
@@ -36,9 +37,11 @@ def build_salesforce_opportunities_tool(salesforce_client):
             return "System Error: Missing sf_username in configuration. Cannot execute action on behalf of user."
 
         try:
+            delegated = extract_delegated_sf_kwargs(config)
             response = await salesforce_client.get_opportunities(
                 username=sf_username,
                 search=search if search else None,
+                **delegated,
             )
 
             if not response.get("success"):

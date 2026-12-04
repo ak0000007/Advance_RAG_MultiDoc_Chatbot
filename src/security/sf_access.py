@@ -63,6 +63,7 @@ class AccessResolver:
         org_id: str = "default",
         trace_id: Optional[str] = None,
         auth_username: Optional[str] = None,
+        delegated_kwargs: Optional[dict[str, Any]] = None,
     ) -> Set[str]:
         """
         Return the subset of account_ids for which user_id has read access.
@@ -115,10 +116,15 @@ class AccessResolver:
                         }
                         try:
                             params = inspect.signature(fn).parameters
-                            if "auth_username" in params or any(
+                            has_varkw = any(
                                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                            ):
+                            )
+                            if "auth_username" in params or has_varkw:
                                 kwargs["auth_username"] = auth_username
+                            if delegated_kwargs:
+                                for dk, dv in delegated_kwargs.items():
+                                    if dk in params or has_varkw:
+                                        kwargs[dk] = dv
                         except (TypeError, ValueError):
                             pass
                         return await fn(**kwargs), True

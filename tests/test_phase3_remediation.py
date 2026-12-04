@@ -52,11 +52,14 @@ def test_p3_1_health_exposes_dev_mode_and_ui_hardening():
     style_css = Path("src/ui/static/style.css").read_text(encoding="utf-8")
     index_html = Path("src/ui/static/index.html").read_text(encoding="utf-8")
 
-    # Auth headers across fetch calls + DEV_MODE gate
-    assert "getAuthHeaders" in app_js
-    assert "Authorization" in app_js and "X-API-Key" in app_js
-    assert "applyDevModeUI" in app_js
-    assert 'id="sf-override-container"' in index_html
+    # Approach 1 OAuth BFF UI hardening: cookie credentials + no manual sf_username or localStorage token prompts
+    assert "initAuthUI" in app_js
+    assert "credentials: 'include'" in app_js
+    assert "localStorage.getItem('authToken')" not in app_js
+    assert 'id="sf-override-container"' not in index_html
+    assert 'id="sf-username"' not in index_html
+    assert 'id="btn-sf-login"' in index_html
+    assert 'id="user-pill"' in index_html
 
     # Approval panel stays visible on !r.ok / onError and hides only inside onDone
     resume_section = app_js.split("async function sendResume")[1].split("// ── Loading states")[0]

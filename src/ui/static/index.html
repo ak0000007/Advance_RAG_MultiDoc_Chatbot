@@ -53,27 +53,19 @@
         </div>
       </div>
 
-      <!-- Config & Stats bar in header -->
-      <div class="header-center" id="sf-override-container" style="display: none;">
-        <div class="sf-pill-container" title="Salesforce context user for Apex CRM tools (DEV_MODE only)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <div class="header-right">
+        <div id="user-pill" class="user-pill" style="display: none;" title="Authenticated Salesforce User">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
             <circle cx="12" cy="7" r="4"/>
           </svg>
-          <input
-            id="sf-username"
-            type="text"
-            placeholder="Salesforce User (optional)"
-            autocomplete="off"
-            spellcheck="false"
-            disabled
-          />
+          <span id="user-pill-text"></span>
         </div>
-      </div>
-
-      <div class="header-right">
-        <button id="btn-auth" class="btn-ghost" title="Set Bearer Token or API Key">
-          <span>Auth</span>
+        <a id="btn-sf-login" href="/auth/salesforce/login" class="btn-ghost btn-sf-signin" style="display: none;" title="Sign in with Salesforce OAuth 2.0 + PKCE">
+          <span>Sign in with Salesforce</span>
+        </a>
+        <button id="btn-sf-logout" class="btn-ghost" style="display: none;" title="Sign out and revoke Salesforce session">
+          <span>Logout</span>
         </button>
         <div class="system-status" title="API System Health">
           <span id="health-dot" class="status-indicator"></span>
@@ -131,6 +123,10 @@
 
       <!-- ── Main Chat Canvas ──────────────────────────────────────────────── -->
       <main class="chat-viewport">
+        <div id="auth-banner" class="auth-banner" style="display: none;">
+          <span>🔒 Sign in with your Salesforce account to access CRM tools and conversation history.</span>
+          <a href="/auth/salesforce/login" class="btn-sf-banner-link">Sign in with Salesforce</a>
+        </div>
         <div id="chat-wrap" class="chat-stream">
         
           <!-- Stunning Empty State / Hero -->

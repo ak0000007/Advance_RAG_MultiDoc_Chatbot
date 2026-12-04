@@ -158,10 +158,10 @@ def test_shared_key_without_sf_default_username_never_picks_body(client, capture
     assert cfg["configurable"]["sf_username"] != "ceo@target-corp.com"
 
 
-def test_dev_mode_true_body_username_honoured_and_sanitized(client, capture_graph, monkeypatch, caplog):
+def test_dev_mode_true_body_username_ignored_in_approach1(client, capture_graph, monkeypatch):
     """
-    3. DEV_MODE=true: body username honoured, control characters stripped, length capped,
-       and a WARNING is logged.
+    3. Approach 1 OAuth BFF: body sf_username is NEVER honoured even when DEV_MODE=true;
+       identity always falls back to server-side config (sf_default_username).
     """
     test_settings = Settings(
         dev_mode=True,
@@ -169,27 +169,21 @@ def test_dev_mode_true_body_username_honoured_and_sanitized(client, capture_grap
     )
     monkeypatch.setattr("src.api.routes.settings", test_settings)
 
-    # Empty auth user in dev mode
     app.dependency_overrides[_verify_auth_and_get_user] = lambda: None
 
-    raw_malicious = "\x00\x1fadmin_user@dev.com\x7f" + ("x" * 200)
+    raw_malicious = "\x00\x1fadmin_user@dev.com\x7f"
     tid = f"thread-dev-{uuid.uuid4().hex[:12]}"
 
-    with caplog.at_level("WARNING"):
-        resp = client.post(
-            "/chat",
-            json={"question": "Dev test", "thread_id": tid, "sf_username": raw_malicious},
-        )
+    resp = client.post(
+        "/chat",
+        json={"question": "Dev test", "thread_id": tid, "sf_username": raw_malicious},
+    )
     assert resp.status_code == 200
 
     cfg = capture_graph.captured_configs[-1]
     resolved_username = cfg["configurable"]["sf_username"]
-    assert "\x00" not in resolved_username
-    assert "\x1f" not in resolved_username
-    assert "\x7f" not in resolved_username
-    assert len(resolved_username) <= 100
-    assert resolved_username.startswith("admin_user@dev.com")
-    assert any("DEV_MODE" in r.message for r in caplog.records)
+    assert resolved_username == "default_dev_user"
+    assert "admin_user@dev.com" not in resolved_username
 
 
 def test_open_mode_dev_mode_false_ignores_body(client, capture_graph, monkeypatch):

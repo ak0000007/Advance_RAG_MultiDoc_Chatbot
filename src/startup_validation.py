@@ -23,9 +23,15 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
 
     is_prod = not getattr(settings, "dev_mode", False)
+    env_name = getattr(settings, "environment", "development")
+    sf_oauth_enabled = bool(getattr(settings, "sf_oauth_enabled", False))
     crm_active = getattr(settings, "is_crm_active", False)
     writes_active = getattr(settings, "writes_enabled", True) and crm_active
     backend, reason = resolve_checkpointer_backend(getattr(settings, "postgres_url", None))
+
+    # 0. Production environment must NEVER run with DEV_MODE=true
+    if env_name == "production" and getattr(settings, "dev_mode", False):
+        fatals.append("Refusing to start: DEV_MODE=true is forbidden when ENVIRONMENT=production.")
 
     # 1. Production authentication requirement
     api_key_mapping = getattr(settings, "api_key_mapping", {})
@@ -35,10 +41,17 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
         if hasattr(api_secret_key, "get_secret_value")
         else api_secret_key
     )
-    has_auth = bool(getattr(settings, "sf_auth_enabled", False) or api_key_mapping or sec_key_val)
+    has_auth = bool(
+        sf_oauth_enabled
+        or getattr(settings, "sf_auth_enabled", False)
+        or api_key_mapping
+        or sec_key_val
+    )
 
     if is_prod and not has_auth:
-        fatals.append("Production mode requires authentication: configure SF_AUTH_ENABLED, API_KEY_MAPPING, or API_SECRET_KEY.")
+        fatals.append(
+            "Production mode requires authentication: configure SF_OAUTH_ENABLED, SF_AUTH_ENABLED, API_KEY_MAPPING, or API_SECRET_KEY."
+        )
 
     # 2. Checkpointer persistence with write tools
     if writes_active and backend == "memory":
@@ -77,14 +90,42 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
     has_sf_creds = bool(getattr(settings, "sf_client_id", None) and getattr(settings, "sf_private_key_path", None))
 
     if crm_explicit is True or (crm_active and not mock_sf):
-        if not has_sf_creds and not mock_sf:
+        if not has_sf_creds and not mock_sf and not sf_oauth_enabled:
             fatals.append(
                 "Salesforce credentials (SF_CLIENT_ID and SF_PRIVATE_KEY_PATH) are missing while CRM is enabled. "
-                "Configure credentials, enable MOCK_SALESFORCE=true, or set CRM_ENABLED=false for documents-only mode."
+                "Configure credentials, enable SF_OAUTH_ENABLED=true, enable MOCK_SALESFORCE=true, or set CRM_ENABLED=false for documents-only mode."
             )
 
+    # 5b. SF_OAUTH_ENABLED=true validation (OAuth 2.0 + PKCE BFF; server.key not required)
+    if sf_oauth_enabled:
+        oauth_cid = getattr(settings, "sf_oauth_client_id", None) or getattr(settings, "sf_client_id", None)
+        oauth_secret = getattr(settings, "sf_oauth_client_secret", None)
+        oauth_secret_val = (
+            oauth_secret.get_secret_value()
+            if hasattr(oauth_secret, "get_secret_value")
+            else str(oauth_secret or "")
+        )
+        oauth_redirect = getattr(settings, "sf_oauth_redirect_uri", None)
+        enc_key = getattr(settings, "session_encryption_key", None)
+        enc_key_val = (
+            enc_key.get_secret_value()
+            if hasattr(enc_key, "get_secret_value")
+            else str(enc_key or "")
+        )
+        if not (oauth_cid and oauth_secret_val.strip() and oauth_redirect and enc_key_val.strip()):
+            fatals.append(
+                "SF_OAUTH_ENABLED=true requires SF_OAUTH_CLIENT_ID (or SF_CLIENT_ID), "
+                "SF_OAUTH_CLIENT_SECRET, SF_OAUTH_REDIRECT_URI, and SESSION_ENCRYPTION_KEY."
+            )
+        elif enc_key_val.strip():
+            try:
+                from cryptography.fernet import Fernet
+                Fernet(enc_key_val.strip().encode("utf-8"))
+            except Exception:
+                fatals.append("SESSION_ENCRYPTION_KEY must be a valid base64-encoded 32-byte Fernet key.")
+
     # 6. Shared api_secret_key set without sf_default_username while CRM tools enabled
-    if sec_key_val and not api_key_mapping and not getattr(settings, "sf_auth_enabled", False):
+    if sec_key_val and not api_key_mapping and not getattr(settings, "sf_auth_enabled", False) and not sf_oauth_enabled:
         if crm_active and not getattr(settings, "sf_default_username", None):
             fatals.append(
                 "Shared API_SECRET_KEY is configured without SF_DEFAULT_USERNAME while CRM tools are enabled. "
@@ -129,6 +170,18 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
             f"Multi-worker deployment detected (WEB_CONCURRENCY={workers}) with MemorySaver. "
             "Session states and pending approvals will not be shared across worker processes."
         )
+    if workers > 1 and sf_oauth_enabled and not getattr(settings, "postgres_url", None):
+        msg = (
+            f"SF_OAUTH_ENABLED=true with WEB_CONCURRENCY={workers} requires POSTGRES_URL "
+            "for shared PKCE state and session storage across workers."
+        )
+        if is_prod or env_name == "production":
+            fatals.append(msg)
+        else:
+            warnings.append(msg)
+    if sf_oauth_enabled and env_name == "production" and not getattr(settings, "postgres_url", None):
+        fatals.append("SF_OAUTH_ENABLED=true in ENVIRONMENT=production requires POSTGRES_URL for persistent session storage.")
+
     if workers > 1 and getattr(settings, "sf_auth_enabled", False):
         msg = (
             f"SF_AUTH_ENABLED=true with WEB_CONCURRENCY={workers} uses an in-memory JTI replay cache "
@@ -186,9 +239,13 @@ def validate_runtime_config(settings: Any) -> tuple[list[str], list[str]]:
 
     # 11. Summary log
     auth_mode = (
-        "salesforce_jwt"
-        if getattr(settings, "sf_auth_enabled", False)
-        else ("api_key_mapping" if api_key_mapping else ("api_secret_key" if sec_key_val else "open_unauthenticated"))
+        "salesforce_oauth_pkce"
+        if sf_oauth_enabled
+        else (
+            "salesforce_jwt"
+            if getattr(settings, "sf_auth_enabled", False)
+            else ("api_key_mapping" if api_key_mapping else ("api_secret_key" if sec_key_val else "open_unauthenticated"))
+        )
     )
     audit_status = "enabled" if (backend == "postgres") else "disabled"
     crm_desc = "active (mock)" if mock_sf else ("active" if crm_active else "disabled (docs_only)")

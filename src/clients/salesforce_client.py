@@ -10,7 +10,7 @@ import re
 import jwt
 import httpx
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 # Default timeout for all Salesforce API calls.
 # Prevents hung requests from blocking the graph node indefinitely.
@@ -201,16 +201,16 @@ class SalesforceAsyncClient:
         self,
         client_id: str,
         login_url: str,
-        private_key_path: str,
-        domain: str,
+        private_key_path: Optional[str] = None,
+        domain: str = "",
         http_client: Optional[httpx.AsyncClient] = None,
     ):
         self.client_id = client_id
         self.login_url = login_url.rstrip("/")
         self.domain = domain.rstrip("/")
-        self.private_key_path = Path(private_key_path)
+        self.private_key_path = Path(private_key_path) if private_key_path else None
 
-        self._private_key = self._load_private_key()
+        self._private_key = self._load_private_key() if self.private_key_path is not None else None
         # {username: (token, expiry_timestamp)}
         self._token_cache: dict[str, tuple[str, float]] = {}
         self._lock = asyncio.Lock()
@@ -238,7 +238,7 @@ class SalesforceAsyncClient:
         await self.aclose()
 
     def _load_private_key(self) -> str:
-        if not self.private_key_path.exists():
+        if self.private_key_path is None or not self.private_key_path.exists():
             raise FileNotFoundError(f"Salesforce private key not found at {self.private_key_path}")
         with open(self.private_key_path, "r") as f:
             return f.read()
@@ -278,6 +278,10 @@ class SalesforceAsyncClient:
         Caches tokens in memory for _TOKEN_TTL seconds using per-username locks
         so concurrent users never serialize behind a single global lock.
         """
+        if self._private_key is None:
+            raise RuntimeError(
+                "JWT Bearer private key is not configured; delegated OAuth access_token is required."
+            )
         user_lock = await self._get_user_lock(username)
         async with user_lock:
             now = time.time()
@@ -312,15 +316,36 @@ class SalesforceAsyncClient:
             self._token_cache[username] = (token, now + _TOKEN_TTL)
             return token
 
+    def _resolve_base_url(self, instance_url: Optional[str] = None) -> str:
+        return (instance_url or self.domain).rstrip("/")
+
     async def _authed_request(
         self,
         method: str,
         url: str,
         username: str,
         extra_headers: Optional[dict[str, str]] = None,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
         **kwargs,
     ) -> httpx.Response:
-        """Execute an authenticated SF request; on HTTP 401 evict cache & retry once."""
+        """
+        Execute an authenticated SF request.
+        - Delegated OAuth mode (access_token provided): sends Bearer token directly; on 401 calls refresh_cb once.
+          Never falls back to JWT Bearer impersonation.
+        - Legacy JWT Bearer mode: fetches token via get_access_token(username); on 401 evicts cache & retries once.
+        """
+        if access_token is not None:
+            token = access_token
+            headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
+            resp = await self._request_with_retry(method, url, headers=headers, **kwargs)
+            if resp.status_code == 401 and refresh_cb is not None:
+                token = await refresh_cb()
+                headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
+                resp = await self._request_with_retry(method, url, headers=headers, **kwargs)
+            return resp
+
         token = await self.get_access_token(username)
         headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
         resp = await self._request_with_retry(method, url, headers=headers, **kwargs)
@@ -331,27 +356,53 @@ class SalesforceAsyncClient:
             resp = await self._request_with_retry(method, url, headers=headers, **kwargs)
         return resp
 
-    async def get_opportunities(self, username: str, search: Optional[str] = None) -> dict[str, Any]:
+    async def get_opportunities(
+        self,
+        username: str,
+        search: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
+    ) -> dict[str, Any]:
         """
         Call the custom Apex REST API: GET /services/apexrest/AgentOpportunities
         """
-        url = f"{self.domain}/services/apexrest/AgentOpportunities"
+        base = self._resolve_base_url(instance_url)
+        url = f"{base}/services/apexrest/AgentOpportunities"
         params = {"search": search} if search else {}
 
-        resp = await self._authed_request("get", url, username, params=params)
+        resp = await self._authed_request(
+            "get",
+            url,
+            username,
+            params=params,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
+        )
         if resp.status_code >= 500:
             resp.raise_for_status()
         return _parse_api_response(resp)
 
     async def update_opportunity_status(
-        self, username: str, opportunity_id: str, new_status: str, idempotency_key: Optional[str] = None
+        self,
+        username: str,
+        opportunity_id: str,
+        new_status: str,
+        idempotency_key: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """
         Call the custom Apex REST API: PATCH /services/apexrest/Opportunity/StatusUpdate/
         Returns the structured JSON from OpportunityStatusAPI.cls.
         Raises on HTTP 5xx; passes 4xx back as structured errors for the caller to handle.
         """
-        url = f"{self.domain}/services/apexrest/Opportunity/StatusUpdate/"
+        base = self._resolve_base_url(instance_url)
+        url = f"{base}/services/apexrest/Opportunity/StatusUpdate/"
         payload = {
             "opportunityId": opportunity_id,
             "newStatus": new_status,
@@ -365,6 +416,9 @@ class SalesforceAsyncClient:
             url,
             username,
             extra_headers=extra_headers,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -374,13 +428,20 @@ class SalesforceAsyncClient:
 
     # ── Internal helper ──────────────────────────────────────────────────────
 
-    async def _resolve_id_by_name(self, token: str, sobject: str, name: str) -> Optional[str]:
+    async def _resolve_id_by_name(
+        self,
+        token: str,
+        sobject: str,
+        name: str,
+        instance_url: Optional[str] = None,
+    ) -> Optional[str]:
         """SOQL lookup: record Name → Salesforce Id."""
         if sobject not in _ALLOWED_SOBJECTS:
             raise ValueError(f"Invalid sobject for query resolution: '{sobject}'")
         clean_name = re.sub(r'[\x00-\x1f\x7f]', '', name).strip()[:255]
         safe_name = clean_name.replace('\\', '\\\\').replace("'", "\\'")
-        url = f"{self.domain}/services/data/v60.0/query"
+        base = self._resolve_base_url(instance_url)
+        url = f"{base}/services/data/v60.0/query"
         resp = await self._request_with_retry(
             "get",
             url,
@@ -395,26 +456,63 @@ class SalesforceAsyncClient:
             return records[0]["Id"] if records else None
         return None
 
+    async def _resolve_id_by_name_authed(
+        self,
+        username: str,
+        sobject: str,
+        name: str,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
+    ) -> Optional[str]:
+        if access_token is not None:
+            resolved = await self._resolve_id_by_name(access_token, sobject, name, instance_url=instance_url)
+            if resolved is None and refresh_cb is not None:
+                fresh = await refresh_cb()
+                resolved = await self._resolve_id_by_name(fresh, sobject, name, instance_url=instance_url)
+            return resolved
+        token = await self.get_access_token(username)
+        return await self._resolve_id_by_name(token, sobject, name, instance_url=instance_url)
+
     # ── Booking APIs ─────────────────────────────────────────────────────────
 
-    async def get_booking(self, username: str, booking_id_or_name: Optional[str] = None) -> dict[str, Any]:
+    async def get_booking(
+        self,
+        username: str,
+        booking_id_or_name: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
+    ) -> dict[str, Any]:
         """GET /services/apexrest/Agent/Booking/Get/ — single by ID/name or all user bookings."""
         params: dict[str, str] = {}
         if booking_id_or_name and booking_id_or_name.strip():
             booking_id = booking_id_or_name.strip()
             if not _SF_ID_RE.match(booking_id):
-                token = await self.get_access_token(username)
-                resolved = await self._resolve_id_by_name(token, "Booking__c", booking_id)
+                resolved = await self._resolve_id_by_name_authed(
+                    username,
+                    "Booking__c",
+                    booking_id,
+                    access_token=access_token,
+                    instance_url=instance_url,
+                    refresh_cb=refresh_cb,
+                )
                 if not resolved:
                     return {"isSuccess": False, "message": f"No booking found with name '{booking_id}'.", "data": None}
                 booking_id = resolved
             params["bookingId"] = booking_id
 
+        base = self._resolve_base_url(instance_url)
         resp = await self._authed_request(
             "get",
-            f"{self.domain}/services/apexrest/Agent/Booking/Get/",
+            f"{base}/services/apexrest/Agent/Booking/Get/",
             username,
             params=params,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
         )
         if resp.status_code >= 500:
             resp.raise_for_status()
@@ -426,6 +524,10 @@ class SalesforceAsyncClient:
         booking_id: str,
         update_fields: dict[str, Any],
         idempotency_key: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """PATCH /services/apexrest/Agent/Booking/Update/"""
         payload = {"bookingId": booking_id, **update_fields}
@@ -433,11 +535,15 @@ class SalesforceAsyncClient:
         if idempotency_key:
             extra_headers["Idempotency-Key"] = idempotency_key
 
+        base = self._resolve_base_url(instance_url)
         resp = await self._authed_request(
             "patch",
-            f"{self.domain}/services/apexrest/Agent/Booking/Update/",
+            f"{base}/services/apexrest/Agent/Booking/Update/",
             username,
             extra_headers=extra_headers,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -447,25 +553,41 @@ class SalesforceAsyncClient:
     # ── Travel Package APIs ──────────────────────────────────────────────────
 
     async def get_travel_packages(
-        self, username: str, package_id: Optional[str] = None
+        self,
+        username: str,
+        package_id: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """GET /services/apexrest/Agent/TravelPackage/Get/ — single by ID/name or all active."""
         params: dict[str, str] = {}
         if package_id and package_id.strip():
             pid = package_id.strip()
             if not _SF_ID_RE.match(pid):
-                token = await self.get_access_token(username)
-                resolved = await self._resolve_id_by_name(token, "Travel_Package__c", pid)
+                resolved = await self._resolve_id_by_name_authed(
+                    username,
+                    "Travel_Package__c",
+                    pid,
+                    access_token=access_token,
+                    instance_url=instance_url,
+                    refresh_cb=refresh_cb,
+                )
                 if not resolved:
                     return {"isSuccess": False, "message": f"No travel package found with name '{pid}'.", "data": None}
                 pid = resolved
             params["packageId"] = pid
 
+        base = self._resolve_base_url(instance_url)
         resp = await self._authed_request(
             "get",
-            f"{self.domain}/services/apexrest/Agent/TravelPackage/Get/",
+            f"{base}/services/apexrest/Agent/TravelPackage/Get/",
             username,
             params=params,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
         )
         if resp.status_code >= 500:
             resp.raise_for_status()
@@ -477,6 +599,10 @@ class SalesforceAsyncClient:
         package_id: str,
         update_fields: dict[str, Any],
         idempotency_key: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """PATCH /services/apexrest/Agent/TravelPackage/Update/"""
         payload = {"packageId": package_id, **update_fields}
@@ -484,11 +610,15 @@ class SalesforceAsyncClient:
         if idempotency_key:
             extra_headers["Idempotency-Key"] = idempotency_key
 
+        base = self._resolve_base_url(instance_url)
         resp = await self._authed_request(
             "patch",
-            f"{self.domain}/services/apexrest/Agent/TravelPackage/Update/",
+            f"{base}/services/apexrest/Agent/TravelPackage/Update/",
             username,
             extra_headers=extra_headers,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -502,6 +632,10 @@ class SalesforceAsyncClient:
         username: str,
         booking_id: Optional[str] = None,
         payment_id: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """GET /services/apexrest/Agent/Payment/Get/ — by paymentId/name, bookingId/name, or all user payments."""
         params: dict[str, str] = {}
@@ -509,8 +643,14 @@ class SalesforceAsyncClient:
         if payment_id and payment_id.strip():
             pid = payment_id.strip()
             if not _SF_ID_RE.match(pid):
-                token = await self.get_access_token(username)
-                resolved = await self._resolve_id_by_name(token, "Payment__c", pid)
+                resolved = await self._resolve_id_by_name_authed(
+                    username,
+                    "Payment__c",
+                    pid,
+                    access_token=access_token,
+                    instance_url=instance_url,
+                    refresh_cb=refresh_cb,
+                )
                 if not resolved:
                     return {"isSuccess": False, "message": f"No payment found with name '{pid}'.", "data": None}
                 pid = resolved
@@ -518,18 +658,28 @@ class SalesforceAsyncClient:
         elif booking_id and booking_id.strip():
             bid = booking_id.strip()
             if not _SF_ID_RE.match(bid):
-                token = await self.get_access_token(username)
-                resolved = await self._resolve_id_by_name(token, "Booking__c", bid)
+                resolved = await self._resolve_id_by_name_authed(
+                    username,
+                    "Booking__c",
+                    bid,
+                    access_token=access_token,
+                    instance_url=instance_url,
+                    refresh_cb=refresh_cb,
+                )
                 if not resolved:
                     return {"isSuccess": False, "message": f"No booking found with name '{bid}'.", "data": None}
                 bid = resolved
             params["bookingId"] = bid
 
+        base = self._resolve_base_url(instance_url)
         resp = await self._authed_request(
             "get",
-            f"{self.domain}/services/apexrest/Agent/Payment/Get/",
+            f"{base}/services/apexrest/Agent/Payment/Get/",
             username,
             params=params,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
         )
         if resp.status_code >= 500:
             resp.raise_for_status()
@@ -541,6 +691,10 @@ class SalesforceAsyncClient:
         payment_id: str,
         update_fields: dict[str, Any],
         idempotency_key: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """PATCH /services/apexrest/Agent/Payment/Update/"""
         payload = {"paymentId": payment_id, **update_fields}
@@ -548,11 +702,15 @@ class SalesforceAsyncClient:
         if idempotency_key:
             extra_headers["Idempotency-Key"] = idempotency_key
 
+        base = self._resolve_base_url(instance_url)
         resp = await self._authed_request(
             "patch",
-            f"{self.domain}/services/apexrest/Agent/Payment/Update/",
+            f"{base}/services/apexrest/Agent/Payment/Update/",
             username,
             extra_headers=extra_headers,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
             json=payload,
         )
         if resp.status_code >= 500:
@@ -564,6 +722,10 @@ class SalesforceAsyncClient:
         user_id: str,
         record_ids: list[str],
         auth_username: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, bool]:
         """
         Query Salesforce UserRecordAccess to determine read permissions on a list of record IDs.
@@ -585,13 +747,18 @@ class SalesforceAsyncClient:
         soql = f"SELECT RecordId, HasReadAccess FROM UserRecordAccess WHERE UserId = '{safe_user_id}' AND RecordId IN ({formatted_ids})"
 
         uname = auth_username or user_id
-        token = await self.get_access_token(uname)
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        }
-        url = f"{self.domain.rstrip('/')}/services/data/v60.0/query/"
-        resp = await self._request_with_retry("get", url, headers=headers, params={"q": soql})
+        base = self._resolve_base_url(instance_url)
+        url = f"{base}/services/data/v60.0/query/"
+        resp = await self._authed_request(
+            "get",
+            url,
+            uname,
+            extra_headers={"Content-Type": "application/json"},
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
+            params={"q": soql},
+        )
         if resp.status_code >= 400:
             raise RuntimeError(f"Salesforce UserRecordAccess query failed HTTP {resp.status_code}: {resp.text}")
 
@@ -623,6 +790,9 @@ class SalesforceAsyncClient:
         action_kind: str = "apex",
         api_version: str = "v63.0",
         timeout_seconds: Optional[float] = None,
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """
         Invoke an allowlisted Salesforce @InvocableMethod Apex class or active Autolaunched Flow
@@ -631,10 +801,14 @@ class SalesforceAsyncClient:
         """
         self._validate_invocable_target(action_name, action_kind, api_version)
         clean_inputs = {k: v for k, v in (inputs or {}).items() if v is not None and v != ""}
-        url = f"{self.domain}/services/data/{api_version}/actions/custom/{action_kind}/{action_name}"
+        base = self._resolve_base_url(instance_url)
+        url = f"{base}/services/data/{api_version}/actions/custom/{action_kind}/{action_name}"
         kwargs: dict[str, Any] = {
             "extra_headers": {"Content-Type": "application/json"},
             "json": {"inputs": [clean_inputs]},
+            "access_token": access_token,
+            "instance_url": instance_url,
+            "refresh_cb": refresh_cb,
         }
         if timeout_seconds is not None:
             kwargs["timeout"] = httpx.Timeout(timeout_seconds)
@@ -651,10 +825,71 @@ class SalesforceAsyncClient:
         *,
         action_kind: str = "apex",
         api_version: str = "v63.0",
+        access_token: Optional[str] = None,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> dict[str, Any]:
         """GET /services/data/{api_version}/actions/custom/{apex|flow}/{action_name} metadata."""
         self._validate_invocable_target(action_name, action_kind, api_version)
-        url = f"{self.domain}/services/data/{api_version}/actions/custom/{action_kind}/{action_name}"
-        resp = await self._authed_request("get", url, username)
+        base = self._resolve_base_url(instance_url)
+        url = f"{base}/services/data/{api_version}/actions/custom/{action_kind}/{action_name}"
+        resp = await self._authed_request(
+            "get",
+            url,
+            username,
+            access_token=access_token,
+            instance_url=instance_url,
+            refresh_cb=refresh_cb,
+        )
         resp.raise_for_status()
         return resp.json()
+
+
+class DelegatedSalesforceCredentials:
+    """
+    In-memory per-request holder for delegated OAuth credentials.
+    Non-primitive type stored under '__'-prefixed configurable key so LangGraph's
+    get_checkpoint_metadata() never persists tokens into checkpoints or traces.
+    """
+
+    __slots__ = ("access_token", "instance_url", "refresh_cb")
+
+    def __init__(
+        self,
+        access_token: str,
+        instance_url: Optional[str] = None,
+        refresh_cb: Optional[Callable[[], Awaitable[str]]] = None,
+    ) -> None:
+        self.access_token = access_token
+        self.instance_url = instance_url
+        self.refresh_cb = refresh_cb
+
+    def __repr__(self) -> str:
+        return "<DelegatedSalesforceCredentials [REDACTED]>"
+
+
+def extract_delegated_sf_kwargs(config: Optional[Any]) -> dict[str, Any]:
+    """
+    Extract delegated OAuth kwargs (access_token, instance_url, refresh_cb) from
+    RunnableConfig['configurable'] ONLY when delegated credentials are present.
+    Returns empty dict in legacy/mock modes so strict mock signatures stay intact.
+    """
+    cfg = (config or {}).get("configurable", {}) if isinstance(config, dict) else (getattr(config, "configurable", {}) or {})
+    delegated = cfg.get("__sf_delegated__")
+    if isinstance(delegated, DelegatedSalesforceCredentials) and delegated.access_token:
+        kwargs: dict[str, Any] = {"access_token": delegated.access_token}
+        if delegated.instance_url:
+            kwargs["instance_url"] = delegated.instance_url
+        if delegated.refresh_cb is not None:
+            kwargs["refresh_cb"] = delegated.refresh_cb
+        return kwargs
+
+    access_token = cfg.get("sf_access_token")
+    if not access_token:
+        return {}
+    kwargs = {"access_token": access_token}
+    if cfg.get("sf_instance_url"):
+        kwargs["instance_url"] = cfg["sf_instance_url"]
+    if cfg.get("sf_refresh_cb") is not None:
+        kwargs["refresh_cb"] = cfg["sf_refresh_cb"]
+    return kwargs

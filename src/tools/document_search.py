@@ -10,6 +10,7 @@ from typing import Optional, Any
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 from langchain_core.output_parsers import PydanticOutputParser
+from src.clients.salesforce_client import extract_delegated_sf_kwargs
 from src.rag.grading import ChunkGrade, RetrievalGrade
 from src.retrieval.citations import format_document_citation
 from src.security.pii import scrub_for_log, scrub_text
@@ -109,13 +110,17 @@ def build_document_search_tool(
 
             if account_docs:
                 distinct_accounts = {aid for _, aid in account_docs}
-                readable = await access_resolver.readable_accounts(
-                    user_id=sf_user_id,
-                    account_ids=distinct_accounts,
-                    org_id=sf_org_id,
-                    trace_id=trace_id,
-                    auth_username=sf_username,
-                )
+                delegated = extract_delegated_sf_kwargs(config)
+                ra_kwargs: dict[str, Any] = {
+                    "user_id": sf_user_id,
+                    "account_ids": distinct_accounts,
+                    "org_id": sf_org_id,
+                    "trace_id": trace_id,
+                    "auth_username": sf_username,
+                }
+                if delegated:
+                    ra_kwargs["delegated_kwargs"] = delegated
+                readable = await access_resolver.readable_accounts(**ra_kwargs)
                 for doc, aid in account_docs:
                     if aid in readable:
                         surviving.append(doc)

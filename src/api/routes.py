@@ -118,6 +118,8 @@ class AuthUser(str):
     """
     Authenticated user wrapper carrying username, tenant_id, and Salesforce context.
     Inherits from str so existing string consumers continue to function seamlessly.
+    Runtime-only delegated tokens (sf_access_token, sf_instance_url, session_hash)
+    must NEVER be persisted to checkpoints, audit logs, or observability traces.
     """
     username: str
     tenant_id: str
@@ -126,6 +128,9 @@ class AuthUser(str):
     sf_org_id: Optional[str]
     sf_contact_id: Optional[str]
     api_key_id: Optional[str]
+    sf_access_token: Optional[str]
+    sf_instance_url: Optional[str]
+    session_hash: Optional[str]
 
     def __new__(
         cls,
@@ -136,6 +141,9 @@ class AuthUser(str):
         sf_org_id: Optional[str] = None,
         sf_contact_id: Optional[str] = None,
         api_key_id: Optional[str] = None,
+        sf_access_token: Optional[str] = None,
+        sf_instance_url: Optional[str] = None,
+        session_hash: Optional[str] = None,
     ):
         obj = super().__new__(cls, username)
         obj.username = username
@@ -145,6 +153,9 @@ class AuthUser(str):
         obj.sf_org_id = sf_org_id
         obj.sf_contact_id = sf_contact_id
         obj.api_key_id = api_key_id
+        obj.sf_access_token = sf_access_token
+        obj.sf_instance_url = sf_instance_url
+        obj.session_hash = session_hash
         return obj
 
 
@@ -287,6 +298,12 @@ def _verify_auth_and_get_user(
     elif isinstance(api_key, str):
         token = api_key
 
+    if getattr(settings, "sf_oauth_enabled", False) is True:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please sign in with Salesforce.",
+        )
+
     if getattr(settings, "sf_auth_enabled", False) is True:
         if not token:
             raise HTTPException(
@@ -343,6 +360,58 @@ def _verify_auth_and_get_user(
     return None
 
 
+async def _verify_request_auth(
+    request: Request,
+    auth_bearer: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+    api_key: Optional[str] = Security(security_api_key),
+    pool: Any = Depends(get_db_pool),
+) -> Optional[AuthUser]:
+    """
+    Async request-level auth dependency supporting:
+      1. Existing test overrides on `_verify_auth_and_get_user`.
+      2. OAuth 2.0 + PKCE BFF HttpOnly session cookie when `SF_OAUTH_ENABLED=true`.
+      3. Existing JWT / API-key / dev fallback via `_verify_auth_and_get_user`.
+    Also enforces Origin/Referer CSRF check on state-changing HTTP methods.
+    """
+    from src.api.auth_salesforce import load_oauth_session, verify_csrf_origin
+
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        verify_csrf_origin(request)
+
+    if hasattr(request, "app") and hasattr(request.app, "dependency_overrides"):
+        if _verify_auth_and_get_user in request.app.dependency_overrides:
+            override = request.app.dependency_overrides[_verify_auth_and_get_user]
+            res = override() if callable(override) else override
+            if inspect.isawaitable(res):
+                return await res
+            return res
+
+    if getattr(settings, "sf_oauth_enabled", False) is True:
+        sid = request.cookies.get(settings.session_cookie_name)
+        if not sid:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. Please sign in with Salesforce.",
+            )
+        sess = await load_oauth_session(sid, pool=pool)
+        if not sess:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired or invalid. Please sign in with Salesforce.",
+            )
+        return AuthUser(
+            username=sess["sf_username"],
+            tenant_id=sess["sf_org_id"],
+            sf_user_id=sess["sf_user_id"],
+            sf_org_id=sess["sf_org_id"],
+            sf_access_token=sess["access_token"],
+            sf_instance_url=sess["instance_url"],
+            session_hash=sess["session_hash"],
+        )
+
+    return _verify_auth_and_get_user(auth_bearer=auth_bearer, api_key=api_key)
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _resolve_caller_identity(auth_user: Optional[str | AuthUser]) -> tuple[str, Optional[str]]:
@@ -372,7 +441,7 @@ def _resolve_caller_identity(auth_user: Optional[str | AuthUser]) -> tuple[str, 
 
 async def get_graph_for_request(
     request: Request,
-    auth_user: Optional[str | AuthUser] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str | AuthUser] = Depends(_verify_request_auth),
 ):
     """
     Resolve tenant identity and return cached compiled graph instance for tenant.
@@ -420,7 +489,7 @@ async def get_graph_for_request(
 
 async def check_rate_limit(
     request: Request,
-    auth_user: Optional[str | AuthUser] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str | AuthUser] = Depends(_verify_request_auth),
 ) -> None:
     """
     Enforce tenant-aware sliding-window rate limiting on LLM/chat operations.
@@ -446,10 +515,14 @@ def _resolve_identity(auth_user: Optional[str | AuthUser]) -> tuple[Optional[str
     """
     Centralized identity resolution used across /chat, /chat/stream, /chat/resume, /chat/resume/stream.
     Returns (sf_username, tenant_id).
-    When DEV_MODE is false, sf_username comes strictly from auth_user or sf_default_username.
+    Identity comes strictly from auth_user or sf_default_username.
     """
     sf_user_id = getattr(auth_user, "sf_user_id", None)
-    sf_auth_active = (getattr(settings, "sf_auth_enabled", False) is True) or bool(sf_user_id)
+    sf_auth_active = (
+        (getattr(settings, "sf_oauth_enabled", False) is True)
+        or (getattr(settings, "sf_auth_enabled", False) is True)
+        or bool(sf_user_id)
+    )
 
     if sf_auth_active:
         sf_username = getattr(auth_user, "username", None) or (str(auth_user) if auth_user else None)
@@ -490,6 +563,9 @@ def _build_config(
     sf_org_id: str | None = None,
     sf_contact_id: str | None = None,
     sf_auth_active: bool = False,
+    sf_access_token: str | None = None,
+    sf_instance_url: str | None = None,
+    sf_refresh_cb: Any = None,
     provider: str | None = None,
     model: str | None = None,
 ) -> dict:
@@ -552,6 +628,15 @@ def _build_config(
         configurable["sf_contact_id"] = sf_contact_id
     if sf_auth_active:
         configurable["sf_auth_active"] = True
+    # Delegated OAuth credentials live strictly in-memory under a '__'-prefixed non-primitive
+    # object in configurable so LangGraph never persists them into checkpoints, metadata, or traces.
+    if sf_access_token:
+        from src.clients.salesforce_client import DelegatedSalesforceCredentials
+        configurable["__sf_delegated__"] = DelegatedSalesforceCredentials(
+            access_token=sf_access_token,
+            instance_url=sf_instance_url,
+            refresh_cb=sf_refresh_cb,
+        )
 
     configurable["langfuse_context"] = {
         "trace_name": trace_name,
@@ -641,7 +726,8 @@ async def _assert_thread_access(
 
     # Open mode with no key: threads are unowned/anonymous; ownership cannot be enforced
     has_auth_configured = bool(
-        settings.sf_auth_enabled
+        settings.sf_oauth_enabled
+        or settings.sf_auth_enabled
         or settings.api_key_mapping
         or (
             settings.api_secret_key.get_secret_value()
@@ -713,6 +799,7 @@ def _prepare_chat_context(
     request: ChatRequest,
     auth_user: Optional[str | AuthUser],
     trace_id: Optional[str] = None,
+    pool: Any = None,
 ) -> tuple[dict, dict, str]:
     """
     Standardize message sequence, authenticated sf_username, tenant_id, owner context, and thread config.
@@ -764,18 +851,20 @@ def _prepare_chat_context(
     sf_role = getattr(auth_user, "sf_role", None)
     sf_org_id = getattr(auth_user, "sf_org_id", None)
     sf_contact_id = getattr(auth_user, "sf_contact_id", None)
-    sf_auth_active = (getattr(settings, "sf_auth_enabled", False) is True) or bool(sf_user_id)
+    sf_access_token = getattr(auth_user, "sf_access_token", None)
+    sf_instance_url = getattr(auth_user, "sf_instance_url", None)
+    session_hash = getattr(auth_user, "session_hash", None)
+    sf_refresh_cb = None
+    if session_hash and sf_access_token:
+        from src.api.auth_salesforce import build_session_refresh_callback
+        sf_refresh_cb = build_session_refresh_callback(session_hash, pool, sf_access_token)
+    sf_auth_active = (
+        (getattr(settings, "sf_oauth_enabled", False) is True)
+        or (getattr(settings, "sf_auth_enabled", False) is True)
+        or bool(sf_user_id)
+    )
 
     sf_username, tenant_id = _resolve_identity(auth_user)
-
-    # Body-supplied sf_username is honoured ONLY when DEV_MODE=true
-    if settings.dev_mode and request.sf_username and not sf_auth_active:
-        raw_body_user = re.sub(r"[\x00-\x1f\x7f]", "", str(request.sf_username)).strip()[:100]
-        if raw_body_user:
-            logger.warning("DEV_MODE: using body-supplied sf_username '%s'", raw_body_user)
-            sf_username = raw_body_user
-    elif request.sf_username:
-        logger.debug("Non-DEV_MODE: request.sf_username ignored.")
 
     owner_tenant_id, owner_user_id = _resolve_caller_identity(auth_user)
     api_key_id = getattr(auth_user, "api_key_id", None) if auth_user else None
@@ -793,6 +882,9 @@ def _prepare_chat_context(
         sf_org_id=sf_org_id,
         sf_contact_id=sf_contact_id,
         sf_auth_active=sf_auth_active,
+        sf_access_token=sf_access_token,
+        sf_instance_url=sf_instance_url,
+        sf_refresh_cb=sf_refresh_cb,
         provider=resolved_provider,
         model=resolved_model,
     )
@@ -1314,7 +1406,7 @@ def health():
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
-    auth_user: Optional[str] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str] = Depends(_verify_request_auth),
     _rate_limit: None = Depends(check_rate_limit),
     graph=Depends(get_graph_for_request),
     pool: Any = Depends(get_db_pool),
@@ -1331,7 +1423,7 @@ async def chat(
     trace_id = getattr(request, "trace_id", None) or generate_trace_id()
     if request.thread_id:
         await _assert_thread_access(graph, request.thread_id, auth_user, endpoint="chat", trace_id=trace_id, pool=pool)
-    inputs, config, thread_id = _prepare_chat_context(request, auth_user, trace_id=trace_id)
+    inputs, config, thread_id = _prepare_chat_context(request, auth_user, trace_id=trace_id, pool=pool)
 
     # Check tenant token quota
     tenant_id = config.get("configurable", {}).get("tenant_id") or "default"
@@ -1353,7 +1445,7 @@ async def chat(
 @router.post("/chat/stream")
 async def chat_stream(
     request: ChatRequest,
-    auth_user: Optional[str] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str] = Depends(_verify_request_auth),
     _rate_limit: None = Depends(check_rate_limit),
     graph=Depends(get_graph_for_request),
     pool: Any = Depends(get_db_pool),
@@ -1365,7 +1457,7 @@ async def chat_stream(
     trace_id = getattr(request, "trace_id", None) or generate_trace_id()
     if request.thread_id:
         await _assert_thread_access(graph, request.thread_id, auth_user, endpoint="chat_stream", trace_id=trace_id, pool=pool)
-    inputs, config, thread_id = _prepare_chat_context(request, auth_user, trace_id=trace_id)
+    inputs, config, thread_id = _prepare_chat_context(request, auth_user, trace_id=trace_id, pool=pool)
 
     # Check tenant token quota
     tenant_id = config.get("configurable", {}).get("tenant_id") or "default"
@@ -1395,7 +1487,7 @@ async def chat_stream(
 @router.post("/chat/resume", response_model=ChatResponse)
 async def resume_chat(
     request: ResumeRequest,
-    auth_user: Optional[str] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str] = Depends(_verify_request_auth),
     _rate_limit: None = Depends(check_rate_limit),
     graph=Depends(get_graph_for_request),
     pool: Any = Depends(get_db_pool),
@@ -1428,7 +1520,14 @@ async def resume_chat(
     caller_sf_role = getattr(auth_user, "sf_role", None)
     caller_sf_org_id = getattr(auth_user, "sf_org_id", None)
     caller_sf_contact_id = getattr(auth_user, "sf_contact_id", None)
-    sf_auth_active = bool(settings.sf_auth_enabled or caller_sf_user_id)
+    caller_sf_access_token = getattr(auth_user, "sf_access_token", None)
+    caller_sf_instance_url = getattr(auth_user, "sf_instance_url", None)
+    caller_session_hash = getattr(auth_user, "session_hash", None)
+    caller_sf_refresh_cb = None
+    if caller_session_hash and caller_sf_access_token:
+        from src.api.auth_salesforce import build_session_refresh_callback
+        caller_sf_refresh_cb = build_session_refresh_callback(caller_session_hash, pool, caller_sf_access_token)
+    sf_auth_active = bool(settings.sf_oauth_enabled or settings.sf_auth_enabled or caller_sf_user_id)
 
     # Check tenant token quota
     allowed, reason = await check_tenant_quota(
@@ -1456,6 +1555,9 @@ async def resume_chat(
         sf_org_id=caller_sf_org_id,
         sf_contact_id=caller_sf_contact_id,
         sf_auth_active=sf_auth_active,
+        sf_access_token=caller_sf_access_token,
+        sf_instance_url=caller_sf_instance_url,
+        sf_refresh_cb=caller_sf_refresh_cb,
         provider=resolved_provider,
         model=resolved_model,
     )
@@ -1484,7 +1586,7 @@ async def resume_chat(
 @router.post("/chat/resume/stream")
 async def resume_chat_stream(
     request: ResumeRequest,
-    auth_user: Optional[str] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str] = Depends(_verify_request_auth),
     _rate_limit: None = Depends(check_rate_limit),
     graph=Depends(get_graph_for_request),
     pool: Any = Depends(get_db_pool),
@@ -1511,7 +1613,14 @@ async def resume_chat_stream(
     caller_sf_role = getattr(auth_user, "sf_role", None)
     caller_sf_org_id = getattr(auth_user, "sf_org_id", None)
     caller_sf_contact_id = getattr(auth_user, "sf_contact_id", None)
-    sf_auth_active = bool(settings.sf_auth_enabled or caller_sf_user_id)
+    caller_sf_access_token = getattr(auth_user, "sf_access_token", None)
+    caller_sf_instance_url = getattr(auth_user, "sf_instance_url", None)
+    caller_session_hash = getattr(auth_user, "session_hash", None)
+    caller_sf_refresh_cb = None
+    if caller_session_hash and caller_sf_access_token:
+        from src.api.auth_salesforce import build_session_refresh_callback
+        caller_sf_refresh_cb = build_session_refresh_callback(caller_session_hash, pool, caller_sf_access_token)
+    sf_auth_active = bool(settings.sf_oauth_enabled or settings.sf_auth_enabled or caller_sf_user_id)
 
     # Check tenant token quota
     allowed, reason = await check_tenant_quota(
@@ -1539,6 +1648,9 @@ async def resume_chat_stream(
         sf_org_id=caller_sf_org_id,
         sf_contact_id=caller_sf_contact_id,
         sf_auth_active=sf_auth_active,
+        sf_access_token=caller_sf_access_token,
+        sf_instance_url=caller_sf_instance_url,
+        sf_refresh_cb=caller_sf_refresh_cb,
         provider=resolved_provider,
         model=resolved_model,
     )
@@ -1558,7 +1670,7 @@ async def resume_chat_stream(
 @router.get("/audit/{thread_id}")
 async def get_thread_audit_log(
     thread_id: str,
-    auth_user: Optional[str | AuthUser] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str | AuthUser] = Depends(_verify_request_auth),
     graph=Depends(get_graph_for_request),
     pool=Depends(get_db_pool),
 ):
@@ -1587,7 +1699,7 @@ async def get_thread_audit_log(
 
 
 @router.get("/metrics")
-def get_metrics(auth_user: Optional[str] = Depends(_verify_auth_and_get_user)):
+def get_metrics(auth_user: Optional[str] = Depends(_verify_request_auth)):
     """
     Prometheus scraper endpoint. Protected via API key when api_secret_key is configured.
     """
@@ -1600,7 +1712,7 @@ def get_metrics(auth_user: Optional[str] = Depends(_verify_auth_and_get_user)):
 async def list_threads(
     limit: int = 50,
     offset: int = 0,
-    auth_user: Optional[str | AuthUser] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str | AuthUser] = Depends(_verify_request_auth),
     pool=Depends(get_db_pool),
 ):
     """
@@ -1619,7 +1731,8 @@ async def list_threads(
             is_approver = True
 
     has_auth_configured = bool(
-        settings.sf_auth_enabled
+        settings.sf_oauth_enabled
+        or settings.sf_auth_enabled
         or settings.api_key_mapping
         or (
             settings.api_secret_key.get_secret_value()
@@ -1737,7 +1850,7 @@ async def list_threads(
 @router.get("/threads/{thread_id}", response_model=ThreadDetail)
 async def get_thread(
     thread_id: str,
-    auth_user: Optional[str | AuthUser] = Depends(_verify_auth_and_get_user),
+    auth_user: Optional[str | AuthUser] = Depends(_verify_request_auth),
     graph=Depends(get_graph_for_request),
     pool=Depends(get_db_pool),
 ):

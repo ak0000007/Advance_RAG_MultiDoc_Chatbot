@@ -46,6 +46,15 @@ def get_salesforce_client() -> SalesforceAsyncClient | None:
         from src.clients.mock_salesforce import MockSalesforceAsyncClient
         return MockSalesforceAsyncClient()
 
+    oauth_client_id = settings.sf_oauth_client_id or settings.sf_client_id
+    if settings.sf_oauth_enabled and oauth_client_id:
+        return SalesforceAsyncClient(
+            client_id=oauth_client_id,
+            login_url=settings.sf_login_url,
+            private_key_path=settings.sf_private_key_path,
+            domain=settings.sf_domain,
+        )
+
     if not settings.sf_client_id or not settings.sf_private_key_path:
         return None
         

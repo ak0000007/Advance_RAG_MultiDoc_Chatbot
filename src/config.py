@@ -39,6 +39,16 @@ class Settings(BaseSettings):
     sf_invocable_callout_timeout_seconds: float = 25.0
     sf_invocable_verify_schemas_on_startup: bool = False
 
+    # Salesforce OAuth 2.0 Authorization Code + PKCE (BFF Session Auth)
+    sf_oauth_enabled: bool = False
+    sf_oauth_client_id: str | None = None
+    sf_oauth_client_secret: SecretStr | None = None
+    sf_oauth_redirect_uri: str = "http://localhost:8000/auth/salesforce/callback"
+    sf_oauth_scopes: str = "api refresh_token openid profile email"
+    session_encryption_key: SecretStr | None = None
+    session_cookie_name: str = "nexus_sf_sid"
+    session_ttl_seconds: int = 28800
+
     # Salesforce Record-Level Access Control & Short-Lived User JWT Auth
     sf_auth_enabled: bool = False
     sf_jwt_public_key: SecretStr | None = None
@@ -118,7 +128,9 @@ class Settings(BaseSettings):
     def is_crm_active(self) -> bool:
         if self.crm_enabled is not None:
             return self.crm_enabled
-        return bool(self.sf_client_id and self.sf_private_key_path) or self.mock_salesforce
+        has_jwt_creds = bool(self.sf_client_id and self.sf_private_key_path)
+        has_oauth_creds = bool(self.sf_oauth_enabled and (self.sf_oauth_client_id or self.sf_client_id))
+        return has_jwt_creds or has_oauth_creds or self.mock_salesforce
 
     @property
     def operator_fallback_allowed(self) -> bool:
@@ -140,6 +152,7 @@ class Settings(BaseSettings):
         "langfuse_enabled",
         "otel_enabled",
         "mock_salesforce",
+        "sf_oauth_enabled",
         "sf_auth_enabled",
         "sf_invocable_actions_enabled",
         "sf_invocable_customer_context",

@@ -10,29 +10,19 @@ const API = '';           // same origin — FastAPI serves this file
 const THREAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 let threadId    = null;   // current session thread
 let interrupted = false;  // waiting for approval?
-let devModeEnabled = false;
-
-function getAuthHeaders(extra = {}) {
-  const headers = { ...extra };
-  const token = (localStorage.getItem('authToken') || '').trim();
-  const apiKey = (localStorage.getItem('apiKey') || '').trim();
-  if (token) {
-    headers['Authorization'] = token.startsWith('Bearer ') ? token : `Bearer ${token}`;
-  }
-  if (apiKey) {
-    headers['X-API-Key'] = apiKey;
-  }
-  return headers;
-}
+let oauthEnabled = false;
+let isAuthenticated = false;
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const chatWrap        = document.getElementById('chat-wrap');
 const emptyState      = document.getElementById('empty-state');
 const questionEl      = document.getElementById('question');
 const sendBtn         = document.getElementById('btn-send');
-const sfUsernameEl    = document.getElementById('sf-username');
-const sfOverrideWrap  = document.getElementById('sf-override-container');
-const btnAuth         = document.getElementById('btn-auth');
+const userPill        = document.getElementById('user-pill');
+const userPillText    = document.getElementById('user-pill-text');
+const btnSfLogin      = document.getElementById('btn-sf-login');
+const btnSfLogout     = document.getElementById('btn-sf-logout');
+const authBanner      = document.getElementById('auth-banner');
 const threadPill      = document.getElementById('thread-pill');
 const healthDot       = document.getElementById('health-dot');
 const approvalPanel   = document.getElementById('approval-panel');
@@ -64,48 +54,84 @@ if (window.marked) {
   });
 }
 
-// ── Health check & DEV_MODE gating ────────────────────────────────────────────
-function applyDevModeUI(enabled) {
-  devModeEnabled = Boolean(enabled);
-  if (sfOverrideWrap) {
-    sfOverrideWrap.style.display = devModeEnabled ? '' : 'none';
+// ── Health check & Salesforce OAuth BFF Session UI ────────────────────────────
+function showSignInPrompt(show) {
+  if (authBanner) {
+    authBanner.style.display = show ? 'flex' : 'none';
   }
-  if (sfUsernameEl) {
-    sfUsernameEl.disabled = !devModeEnabled;
-    if (!devModeEnabled) sfUsernameEl.value = '';
+}
+
+function renderAuthState(meData) {
+  oauthEnabled = Boolean(meData && meData.oauth_enabled);
+  isAuthenticated = Boolean(meData && meData.authenticated);
+
+  if (!oauthEnabled) {
+    if (userPill) userPill.style.display = 'none';
+    if (btnSfLogin) btnSfLogin.style.display = 'none';
+    if (btnSfLogout) btnSfLogout.style.display = 'none';
+    showSignInPrompt(false);
+    return;
   }
+
+  if (isAuthenticated) {
+    const label = meData.display_name && meData.sf_username && meData.display_name !== meData.sf_username
+      ? `${meData.display_name} (${meData.sf_username})`
+      : (meData.sf_username || meData.display_name || 'Signed In');
+    if (userPillText) userPillText.textContent = label;
+    if (userPill) userPill.style.display = 'inline-flex';
+    if (btnSfLogin) btnSfLogin.style.display = 'none';
+    if (btnSfLogout) btnSfLogout.style.display = 'inline-flex';
+    showSignInPrompt(false);
+  } else {
+    if (userPill) userPill.style.display = 'none';
+    if (btnSfLogin) btnSfLogin.style.display = 'inline-flex';
+    if (btnSfLogout) btnSfLogout.style.display = 'none';
+    showSignInPrompt(true);
+  }
+}
+
+async function initAuthUI() {
+  try {
+    const r = await fetch(`${API}/auth/salesforce/me`, { credentials: 'include' });
+    if (r.ok) {
+      const data = await r.json().catch(() => ({}));
+      renderAuthState(data);
+    }
+  } catch (err) {
+    console.warn('Failed to initialize auth UI:', err);
+  }
+}
+
+async function logoutSalesforce() {
+  try {
+    await fetch(`${API}/auth/salesforce/logout`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+  } catch (err) {
+    console.warn('Logout request failed:', err);
+  } finally {
+    renderAuthState({ oauth_enabled: oauthEnabled, authenticated: false });
+    newChat();
+    if (threadList) {
+      threadList.innerHTML = '<div class="thread-empty-notice">Sign in with Salesforce to view history</div>';
+    }
+  }
+}
+
+if (btnSfLogout) {
+  btnSfLogout.addEventListener('click', logoutSalesforce);
 }
 
 async function checkHealth() {
   try {
-    const r = await fetch(`${API}/health`, { headers: getAuthHeaders() });
+    const r = await fetch(`${API}/health`, { credentials: 'include' });
     healthDot.className = r.ok ? 'status-indicator ok' : 'status-indicator error';
-    if (r.ok) {
-      const data = await r.json().catch(() => ({}));
-      applyDevModeUI(Boolean(data && data.dev_mode));
-    }
   } catch {
     healthDot.className = 'status-indicator error';
-    applyDevModeUI(false);
   }
 }
-if (btnAuth) {
-  btnAuth.addEventListener('click', () => {
-    const curTok = localStorage.getItem('authToken') || '';
-    const curKey = localStorage.getItem('apiKey') || '';
-    const nextTok = window.prompt('Bearer Token (leave blank to clear):', curTok);
-    if (nextTok !== null) {
-      if (nextTok.trim()) localStorage.setItem('authToken', nextTok.trim());
-      else localStorage.removeItem('authToken');
-    }
-    const nextKey = window.prompt('API Key / X-API-Key (leave blank to clear):', curKey);
-    if (nextKey !== null) {
-      if (nextKey.trim()) localStorage.setItem('apiKey', nextKey.trim());
-      else localStorage.removeItem('apiKey');
-    }
-    loadHistory();
-  });
-}
+
 checkHealth();
 setInterval(checkHealth, 30_000);
 
@@ -180,10 +206,11 @@ function formatRelativeTime(isoString) {
 async function loadHistory() {
   if (!threadList) return;
   try {
-    const r = await fetch(`${API}/threads`, { headers: getAuthHeaders() });
+    const r = await fetch(`${API}/threads`, { credentials: 'include' });
     if (!r.ok) {
       if (r.status === 401 || r.status === 403) {
-        threadList.innerHTML = '<div class="thread-empty-notice">Authentication required (click Auth)</div>';
+        showSignInPrompt(true);
+        threadList.innerHTML = '<div class="thread-empty-notice">Sign in with Salesforce to view history</div>';
       }
       return;
     }
@@ -238,9 +265,12 @@ async function loadThread(id) {
   setLoading(true);
   addTypingIndicator();
   try {
-    const r = await fetch(`${API}/threads/${encodeURIComponent(id)}`, { headers: getAuthHeaders() });
+    const r = await fetch(`${API}/threads/${encodeURIComponent(id)}`, { credentials: 'include' });
     removeTypingIndicator();
     if (!r.ok) {
+      if (r.status === 401) {
+        showSignInPrompt(true);
+      }
       if (r.status === 404) {
         console.warn(`Thread ${id} not found.`);
         newChat();
@@ -617,20 +647,23 @@ async function sendChat(question) {
   try {
     const payload = {
       question,
-      thread_id:   threadId   || undefined,
-      sf_username: (devModeEnabled && sfUsernameEl && !sfUsernameEl.disabled && sfUsernameEl.value.trim())
-        ? sfUsernameEl.value.trim()
-        : undefined,
+      thread_id: threadId || undefined,
     };
 
     const r = await fetch(`${API}/chat/stream`, {
       method: 'POST',
-      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
 
     if (!r.ok) {
       removeTypingIndicator();
+      if (r.status === 401) {
+        renderAuthState({ oauth_enabled: true, authenticated: false });
+        addMessage('assistant', '🔒 **Authentication Required**: Please [Sign in with Salesforce](/auth/salesforce/login) to continue.');
+        return;
+      }
       const err = await r.json().catch(() => ({ detail: r.statusText }));
       addMessage('assistant', `⚠️ **Error ${r.status}**: ${err.detail ?? r.statusText}`);
       return;
@@ -703,7 +736,8 @@ async function sendResume(decision) {
   try {
     const r = await fetch(`${API}/chat/resume/stream`, {
       method: 'POST',
-      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ thread_id: threadId, decision }),
     });
 
@@ -711,6 +745,11 @@ async function sendResume(decision) {
       removeTypingIndicator();
       interrupted = true;
       approvalPanel.classList.add('visible');
+      if (r.status === 401) {
+        renderAuthState({ oauth_enabled: true, authenticated: false });
+        addMessage('assistant', '🔒 **Session Expired**: Please [Sign in with Salesforce](/auth/salesforce/login) and retry.');
+        return;
+      }
       const err = await r.json().catch(() => ({ detail: r.statusText }));
       addMessage('assistant', `⚠️ **Resume Error ${r.status}**: ${err.detail ?? r.statusText}`);
       return;
@@ -825,7 +864,7 @@ btnApprove.addEventListener('click', () => sendResume('Approve'));
 btnReject.addEventListener ('click', () => sendResume('Reject'));
 
 // ── Init ──────────────────────────────────────────────────────────────────────
-loadHistory();
+initAuthUI().then(() => loadHistory());
 const rawHashThread = window.location.hash ? window.location.hash.replace('#', '').trim() : null;
 const hashThread = rawHashThread && THREAD_ID_RE.test(rawHashThread) ? rawHashThread : null;
 if (rawHashThread && !hashThread) {

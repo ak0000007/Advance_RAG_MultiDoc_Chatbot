@@ -15,6 +15,7 @@ from typing import Any, Iterable, Optional
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 
+from src.clients.salesforce_client import extract_delegated_sf_kwargs
 from src.config import settings
 from src.security.pii import scrub_data
 from src.tools.agentforce_registry import (
@@ -60,6 +61,7 @@ def _build_single_tool(
         if spec.mode == "read":
             timeout = settings.sf_invocable_callout_timeout_seconds if spec.has_callout else None
             try:
+                delegated = extract_delegated_sf_kwargs(config)
                 resp = await salesforce_client.invoke_salesforce_action(
                     username=sf_username,
                     action_name=spec.action_name,
@@ -67,6 +69,7 @@ def _build_single_tool(
                     inputs=action_inputs,
                     api_version=settings.sf_api_version,
                     timeout_seconds=timeout,
+                    **delegated,
                 )
             except Exception as exc:
                 return f"Failed to execute Salesforce action '{spec.action_name}': {exc}"

@@ -11,6 +11,7 @@ from typing import Any, Optional
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 
+from src.clients.salesforce_client import extract_delegated_sf_kwargs
 from src.security.pii import scrub_text
 from src.write_guards import single_record_guard, bulk_intent_guard, session_write_cap
 
@@ -111,9 +112,11 @@ def build_get_booking_tool(salesforce_client):
             return "System Error: Missing sf_username in configuration."
 
         try:
+            delegated = extract_delegated_sf_kwargs(config)
             resp = await salesforce_client.get_booking(
                 username=sf_username,
                 booking_id_or_name=booking_id_or_name if booking_id_or_name else None,
+                **delegated,
             )
             if not resp.get("isSuccess"):
                 return f"Salesforce Error: {resp.get('message')}"
@@ -155,9 +158,11 @@ def build_get_travel_packages_tool(salesforce_client):
             return "System Error: Missing sf_username in configuration."
 
         try:
+            delegated = extract_delegated_sf_kwargs(config)
             resp = await salesforce_client.get_travel_packages(
                 username=sf_username,
                 package_id=package_id if package_id else None,
+                **delegated,
             )
             if not resp.get("isSuccess"):
                 return f"Salesforce Error: {resp.get('message')}"
@@ -206,10 +211,12 @@ def build_get_payments_tool(salesforce_client):
             return "System Error: Missing sf_username in configuration."
 
         try:
+            delegated = extract_delegated_sf_kwargs(config)
             resp = await salesforce_client.get_payments(
                 username=sf_username,
                 booking_id=booking_id_or_name if booking_id_or_name else None,
                 payment_id=payment_id if payment_id else None,
+                **delegated,
             )
             if not resp.get("isSuccess"):
                 return f"Salesforce Error: {resp.get('message')}"

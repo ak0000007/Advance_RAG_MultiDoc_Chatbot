@@ -51,7 +51,7 @@ services:
       - SF_DEFAULT_USERNAME=${SF_DEFAULT_USERNAME:-}
       - DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-solo}
       - LLM_PROVIDER=${LLM_PROVIDER:-google}
-      - LLM_MODEL=${LLM_MODEL:-gemini-2.5-flash}
+      - LLM_MODEL=${LLM_MODEL:-gemini-3.5-flash-lite}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
       - LANGSMITH_TRACING=${LANGSMITH_TRACING:-false}
       - LANGSMITH_API_KEY=${LANGSMITH_API_KEY:-}

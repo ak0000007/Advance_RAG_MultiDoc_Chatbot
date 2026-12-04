@@ -65,6 +65,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
         idempotency_key: str,
         exec_username: str,
         exec_contact_id: str | None = None,
+        delegated_kwargs: dict | None = None,
     ) -> dict:
         """Call the correct client method based on action_type using verified caller identity."""
         if not exec_username:
@@ -75,6 +76,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
             }
         username = exec_username
         action_type = action_type or "opportunity_update"
+        extra_sf = delegated_kwargs or {}
 
         if action_type == "opportunity_update":
             return await salesforce_client.update_opportunity_status(
@@ -82,6 +84,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                 opportunity_id=approval_data["opportunity_id"],
                 new_status=approval_data["new_status"],
                 idempotency_key=idempotency_key,
+                **extra_sf,
             )
         elif action_type == "booking_update":
             return await salesforce_client.update_booking(
@@ -89,6 +92,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                 booking_id=approval_data["record_id"],
                 update_fields=approval_data.get("update_fields", {}),
                 idempotency_key=idempotency_key,
+                **extra_sf,
             )
         elif action_type == "travel_package_update":
             return await salesforce_client.update_travel_package(
@@ -96,6 +100,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                 package_id=approval_data["record_id"],
                 update_fields=approval_data.get("update_fields", {}),
                 idempotency_key=idempotency_key,
+                **extra_sf,
             )
         elif action_type == "payment_update":
             return await salesforce_client.update_payment(
@@ -103,6 +108,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                 payment_id=approval_data["record_id"],
                 update_fields=approval_data.get("update_fields", {}),
                 idempotency_key=idempotency_key,
+                **extra_sf,
             )
         elif action_type in ("sf_invocable_action", "agentforce_action"):
             payload = dict(approval_data.get("update_fields", {}))
@@ -135,6 +141,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                 inputs=payload,
                 api_version=settings.sf_api_version,
                 timeout_seconds=timeout,
+                **extra_sf,
             )
         else:
             return {"isSuccess": False, "message": f"Unknown action_type: '{action_type}'."}
@@ -331,6 +338,8 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                     or state.get("sf_contact_id")
                     or None
                 )
+                from src.clients.salesforce_client import extract_delegated_sf_kwargs
+                delegated_kwargs = extract_delegated_sf_kwargs(config)
                 try:
                     response = await _execute_update(
                         action_type,
@@ -338,6 +347,7 @@ def build_human_approval_node(salesforce_client, pool=None, max_writes_per_sessi
                         idempotency_key,
                         exec_username=str(exec_username),
                         exec_contact_id=str(exec_contact_id) if exec_contact_id else None,
+                        delegated_kwargs=delegated_kwargs,
                     )
                     if response.get("isSuccess"):
                         result = f"Success: {response.get('message')}"

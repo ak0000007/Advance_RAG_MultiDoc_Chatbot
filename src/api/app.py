@@ -41,6 +41,7 @@ from src.telemetry import setup_langsmith
 setup_langsmith()
 
 from src.api.routes import router
+from src.api.auth_salesforce import auth_router
 from src.api.dependencies import get_active_graph, get_compiled_graph
 
 
@@ -59,7 +60,7 @@ async def lifespan(app: FastAPI):
         app_logger.warning("Startup Configuration Warning: %s", w)
 
     if fatals:
-        if settings.dev_mode:
+        if settings.dev_mode and getattr(settings, "environment", "development") != "production":
             for f in fatals:
                 app_logger.warning("DEV_MODE: ignoring fatal configuration error: %s", f)
         else:
@@ -147,5 +148,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
 app.include_router(router)
 app.mount("/ui", StaticFiles(directory="src/ui/static", html=True), name="ui")

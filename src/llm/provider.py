@@ -10,7 +10,7 @@ from src.config import settings
 # Default configuration
 # =========================================================
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 
